@@ -29,9 +29,7 @@ describe("bash timeout schema and message formatting", () => {
     assert.ok("background" in schema.properties);
     assert.equal(
       (schema.properties.background as { description?: string }).description,
-      "Run the command in the background and return immediately (useful for dev servers and long-running builds). " +
-        "You do not need to use '&' at the end of the command when using this parameter. " +
-        "You will be notified when it completes. DO NOT poll for completion.",
+      "Run the command in the background (optional, default false).",
     );
   });
 

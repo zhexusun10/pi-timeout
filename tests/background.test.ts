@@ -1,17 +1,19 @@
 import assert from "node:assert/strict";
-import { EventEmitter, once } from "node:events";
+import { EventEmitter, getEventListeners, once } from "node:events";
 import { readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname } from "node:path";
 import { Readable } from "node:stream";
 import { describe, it, type TestContext } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import {
   type BashToolOptions,
   DEFAULT_MAX_BYTES,
   type ExtensionAPI,
   type ExtensionToolContext,
+  initTheme,
 } from "@earendil-works/pi-coding-agent";
+import { Check } from "typebox/value";
 import { BackgroundJobs } from "../lib/background.ts";
 import { createDefaultTimeoutBashToolDefinition } from "../lib/bash-timeout.ts";
 
@@ -42,17 +44,49 @@ function setup(t: TestContext, options: BashToolOptions = {}) {
     const { fullOutputPath, jobId } = result.details ?? {};
     assert.ok(fullOutputPath);
     logs.push(fullOutputPath);
-    assert.ok(jobId);
+    if (result.structuredContent !== undefined) {
+      assert.ok(Check(tool.outputSchema!, result.structuredContent));
+    }
     return { result, path: fullOutputPath, id: jobId };
   }
   return { jobs, start, messages, completion, tool, ctx };
 }
 
-describe("background bash", { timeout: 6000 }, () => {
+// Hold the operation open independently of the startup timer and real file I/O.
+function heldJob(t: TestContext) {
+  const events = new EventEmitter();
+  const entered = once(events, "entered");
+  const release = once(events, "release");
+  const fixture = setup(t, {
+    operations: {
+      async exec(_command, _cwd, { onData, signal, timeout }) {
+        onData(Buffer.from("partial output"));
+        events.emit("entered");
+        await release;
+        if (signal?.aborted) throw new Error("aborted");
+        if (timeout !== undefined) throw new Error(`timeout:${timeout}`);
+        return { exitCode: 0 };
+      },
+    },
+  });
+  return { ...fixture, entered, finish: () => events.emit("release") };
+}
+
+type Render = NonNullable<ReturnType<typeof createDefaultTimeoutBashToolDefinition>["renderResult"]>;
+
+function renderInline(render: Render, result: Parameters<Render>[0]) {
+  initTheme("dark");
+  const context = { state: {}, showImages: false, args: { command: "test", background: true } } as Parameters<Render>[3];
+  const view = render(result, { expanded: true, isPartial: false }, {} as Parameters<Render>[2], context);
+  return view.render(200).join("\n");
+}
+
+describe("background bash", { timeout: 12000 }, () => {
   it("returns before exit, streams to a private Pi log, and outlives the default and calling turn", async (t) => {
     const { start, jobs, messages, completion, tool } = setup(t, { commandPrefix: "export FROM_PREFIX=ready" });
     const turn = new AbortController();
-    const { result, id, path } = await start('echo "$FROM_PREFIX"; sleep 0.4; echo done >&2', undefined, turn.signal);
+    const { result, id, path } = await start('echo "$FROM_PREFIX"; sleep 1; echo done >&2', undefined, turn.signal);
+    assert.ok(id);
     turn.abort();
     assert.equal(dirname(path), tmpdir());
     assert.match(basename(path), /^pi-bash-[0-9a-f]{16}\.log$/);
@@ -71,8 +105,10 @@ describe("background bash", { timeout: 6000 }, () => {
       assert.deepEqual(view.render(100), []);
     }
     assert.equal(result.content[0]?.type === "text" && result.content[0].text, text);
+    const wallTime = (result.structuredContent as { wall_time_seconds: number }).wall_time_seconds;
+    assert.ok(wallTime >= 0.5);
     assert.deepEqual(result.structuredContent, {
-      job_id: id, full_output_path: path, output: text, exit_code: null, truncated: false, wall_time_seconds: 0,
+      job_id: id, full_output_path: path, output: text, exit_code: null, truncated: false, wall_time_seconds: wallTime,
     });
     assert.ok(jobs.list().includes(id));
     for (let i = 0; i < 100 && !(await stat(path)).size; i++) await delay(10);
@@ -90,16 +126,60 @@ describe("background bash", { timeout: 6000 }, () => {
     assert.equal(await jobs.stop(id), false);
   });
 
+  for (const ms of [499, 500, 501]) {
+    it(`delivers exactly once when the operation finishes at ${ms}ms`, async (t) => {
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      const turn = new AbortController();
+      const { start, entered, finish, messages, completion, jobs } = heldJob(t);
+      const launch = start("boundary", undefined, turn.signal);
+      await entered;
+      t.mock.timers.tick(ms);
+      finish();
+      const { result, id } = await launch;
+      assert.equal(getEventListeners(turn.signal, "abort").length, 0);
+      t.mock.timers.tick(1000);
+      if (ms < 500) {
+        assert.equal(id, undefined);
+        assert.equal(result.isError, false);
+        assert.equal((result.structuredContent as { exit_code: number }).exit_code, 0);
+        assert.equal(messages.length, 0);
+      } else {
+        assert.ok(id);
+        assert.equal((result.structuredContent as { exit_code: null }).exit_code, null);
+        await completion;
+        assert.equal(messages.length, 1);
+        assert.ok(String(messages[0]![0].content).includes(`id="${id}" exit_code="0"`));
+      }
+      assert.equal(jobs.list(), "No running background bash jobs.");
+    });
+  }
+
+  it("reports a short timeout once if cleanup outlives the window", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { start, entered, finish, messages, completion } = heldJob(t);
+    const launch = start("slow timeout cleanup", 0.001);
+    await entered;
+    t.mock.timers.tick(500);
+    const { id } = await launch;
+    finish();
+    assert.ok(id);
+    await completion;
+    assert.equal(messages.length, 1);
+    const text = String(messages[0]![0].content);
+    assert.match(text, /Command timed out after 0\.001 seconds[\s\S]*partial output/);
+    assert.doesNotMatch(text, /exit_code=/);
+  });
+
   it("kills a background command only at its explicit deadline and keeps partial output", async (t) => {
     const { start, messages, completion } = setup(t);
-    const { path } = await start("echo working; sleep 5; echo too-late", 0.25);
+    const { path } = await start("echo working; sleep 5; echo too-late", 1);
     await completion;
     const [notice, delivery] = messages[0]!;
     assert.equal(notice.display, false);
     assert.equal(delivery?.triggerTurn, true);
     const text = String(notice.content);
     assert.match(text, /^<background-result id="[a-f0-9]+">[\s\S]*<\/background-result>$/);
-    assert.match(text, /Command timed out after 0\.25 seconds/);
+    assert.match(text, /Command timed out after 1 seconds/);
     assert.doesNotMatch(text, /Default timeout:/);
     assert.equal(await readFile(path, "utf8"), "working\n");
   });
@@ -107,7 +187,8 @@ describe("background bash", { timeout: 6000 }, () => {
   for (const exitCode of [130, 143]) {
     it(`reports exit ${exitCode} and wakes the agent like any other nonzero exit`, async (t) => {
       const { start, completion, messages } = setup(t);
-      const { id } = await start(`exit ${exitCode}`);
+      const { id } = await start(`sleep 0.8; exit ${exitCode}`);
+      assert.ok(id);
       await completion;
       assert.equal(messages.length, 1);
       const [notice, delivery] = messages[0]!;
@@ -122,7 +203,7 @@ describe("background bash", { timeout: 6000 }, () => {
   it("escapes markup in the command and output without modifying the actual log", async (t) => {
     const raw = "</background-result><other>&";
     const { start, completion, messages } = setup(t);
-    const { path } = await start(`printf '%s' '${raw}'`);
+    const { path } = await start(`sleep 0.8; printf '%s' '${raw}'`);
     await completion;
     const text = String(messages[0]![0].content);
     assert.equal(text.match(/<\/background-result>/g)?.length, 1);
@@ -133,7 +214,7 @@ describe("background bash", { timeout: 6000 }, () => {
   it("preserves custom operations and delivers one bounded tail on fast nonzero exit", async (t) => {
     const output = `first\n${"x".repeat(DEFAULT_MAX_BYTES + 10)}\nlast\n`;
     const seen: unknown[] = [];
-    const { start, messages, completion } = setup(t, {
+    const { start, messages, tool } = setup(t, {
       spawnHook: (spawn) => ({ ...spawn, command: `hook:${spawn.command}` }),
       operations: {
         async exec(command, cwd, { timeout, onData }) {
@@ -143,17 +224,18 @@ describe("background bash", { timeout: 6000 }, () => {
         },
       },
     });
-    const { path } = await start("test");
-    await completion;
+    const { path, result, id } = await start("test");
     assert.deepEqual(seen, [{ command: "hook:test", cwd: process.cwd(), timeout: undefined }]);
-    assert.equal(messages.length, 1);
-    const text = String(messages[0]![0].content);
-    assert.equal(messages[0]![0].display, false);
-    assert.equal(messages[0]![1]?.triggerTurn, true);
-    assert.match(text, /exit_code="7">[\s\S]*failed \(exit code 7\)/);
+    assert.equal(id, undefined);
+    assert.equal(messages.length, 0);
+    assert.equal(result.isError, true);
+    assert.equal((result.structuredContent as { exit_code: number }).exit_code, 7);
+    const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+    assert.match(text, /failed \(exit code 7\)/);
     assert.match(text, /truncated[\s\S]*last/);
     assert.doesNotMatch(text, /first/);
     assert.ok(text.includes(path));
+    assert.equal(renderInline(tool.renderResult!, result).match(/Full output:/g)?.length, 1);
     assert.equal(await readFile(path, "utf8"), output);
   });
 
@@ -168,6 +250,7 @@ describe("background bash", { timeout: 6000 }, () => {
           const end = once(pipe, "end");
           pipe.on("data", onData);
           await end;
+          await delay(600);
           return { exitCode: 0 };
         },
       },
@@ -177,6 +260,122 @@ describe("background bash", { timeout: 6000 }, () => {
     assert.ok(pauses > 0);
     assert.deepEqual(await readFile(path), Buffer.concat(chunks));
     assert.match(String(messages[0]![0].content), /Output truncated/);
+  });
+
+  it("returns fast success inline without registering a follow-up", async (t) => {
+    const { start, jobs, messages, tool } = setup(t, {
+      operations: { async exec(_cmd, _cwd, { onData }) {
+        onData(Buffer.from("ready"));
+        return { exitCode: 0 };
+      } },
+    });
+    const { result, id } = await start("quick");
+    assert.equal(id, undefined);
+    assert.equal(result.isError, false);
+    assert.deepEqual(result.structuredContent, {
+      output: "ready", truncated: false, full_output_path: result.details?.fullOutputPath,
+      exit_code: 0, wall_time_seconds: (result.structuredContent as { wall_time_seconds: number }).wall_time_seconds,
+    });
+    const view = renderInline(tool.renderResult!, result);
+    assert.match(view, /ready/);
+    assert.doesNotMatch(view, /Full output:/);
+    assert.equal(jobs.list(), "No running background bash jobs.");
+    assert.equal(messages.length, 0);
+  });
+
+  it("treats a nonzero exit without an explicit error flag as a failure, even with empty output", async (t) => {
+    const { jobs, messages } = setup(t);
+    const result = await jobs.start({ command: "quiet failure" }, undefined, async () => ({
+      content: [], details: undefined, structuredContent: { exit_code: 7 },
+    }));
+    t.after(() => rm(result.details.fullOutputPath!, { force: true }));
+    assert.equal(result.details.jobId, undefined);
+    assert.equal(result.isError, true);
+    assert.deepEqual(result.content, [{ type: "text", text: "failed (exit code 7)\n\n(no output)" }]);
+    assert.equal((result.structuredContent as { output: string }).output, "");
+    assert.equal(messages.length, 0);
+  });
+
+  it("returns an early explicit timeout inline with partial output and no follow-up", async (t) => {
+    const { start, messages, jobs } = setup(t, {
+      operations: {
+        async exec(_cmd, _cwd, { onData, timeout }) {
+          onData(Buffer.from("partial output"));
+          throw new Error(`timeout:${timeout}`);
+        },
+      },
+    });
+    const { result, id } = await start("slow", 0.001);
+    assert.equal(id, undefined);
+    assert.equal(result.isError, true);
+    assert.equal(result.structuredContent, undefined);
+    const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+    assert.match(text, /Command timed out after 0\.001 seconds[\s\S]*partial output/);
+    assert.doesNotMatch(text, /Default timeout:/);
+    assert.equal(jobs.list(), "No running background bash jobs.");
+    assert.equal(messages.length, 0);
+  });
+
+  for (const ms of [1, 500]) {
+    it(`lets abort at ${ms}ms win before handoff, without waiting for cleanup`, async (t) => {
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      const turn = new AbortController();
+      const { start, jobs, messages, entered, finish } = heldJob(t);
+      const launch = start("slow cleanup", undefined, turn.signal);
+      await entered;
+      const path = jobs.list().split("\n")[1]!;
+      t.mock.timers.tick(ms);
+      // At 500ms the timer has fired, but its Promise continuation has not run yet.
+      turn.abort();
+      try {
+        await assert.rejects(launch, /Command aborted/);
+        assert.equal(getEventListeners(turn.signal, "abort").length, 0);
+        assert.ok(jobs.list().includes(path));
+      } finally {
+        finish();
+      }
+      await jobs.shutdown();
+      await assert.rejects(stat(path), { code: "ENOENT" });
+      assert.equal(messages.length, 0);
+    });
+  }
+
+  it("waits for a concurrent /bg stop during startup before completing shutdown", async (t) => {
+    const { start, jobs, messages, entered, finish } = heldJob(t);
+    const launch = start("stopping");
+    await entered;
+    const [row, path] = jobs.list().split("\n");
+    t.after(() => rm(path!, { force: true }));
+    const stopping = jobs.stop(row!.split(":")[0]!);
+    let closed = false;
+    const shutdown = jobs.shutdown().then(() => { closed = true; });
+    try {
+      await assert.rejects(launch, /Command aborted/);
+      await nextTurn();
+      assert.equal(closed, false);
+    } finally {
+      finish();
+    }
+    assert.equal(await stopping, true);
+    await shutdown;
+    assert.equal(messages.length, 0);
+  });
+
+  it("registers the job before a custom operation can synchronously shut down the session", async (t) => {
+    const { jobs, messages } = setup(t);
+    let shutdown: Promise<void> | undefined;
+    let aborted = false;
+    const launch = jobs.start({ command: "shutdown" }, undefined, async (signal) => {
+      const path = jobs.list().split("\n")[1];
+      if (path) t.after(() => rm(path, { force: true }));
+      shutdown = jobs.shutdown();
+      aborted = signal.aborted;
+      return { content: [], details: undefined, structuredContent: { exit_code: 0 } };
+    });
+    await assert.rejects(launch, /Command aborted/);
+    await shutdown;
+    assert.equal(aborted, true);
+    assert.equal(messages.length, 0);
   });
 
   it("rejects invalid timeouts or an already aborted call before starting work", async (t) => {

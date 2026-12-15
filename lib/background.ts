@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { addAbortListener } from "node:events";
 import { open, unlink, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -24,30 +25,35 @@ export const backgroundOutputSchema = Type.Object({
   wall_time_seconds: Type.Number(),
 });
 
+const STARTUP_WINDOW_MS = 500;
+
 type Run = (signal: AbortSignal, onData: (data: Buffer) => void) => Promise<AgentToolResult<BashToolDetails | undefined>>;
 
 interface Job {
   id: string;
   command: string;
   fullOutputPath: string;
-  controller: AbortController;
-  done: Promise<void>;
+  cancel: () => void;
+  done: Promise<JobResult>;
 }
 
 // Read only the end of the original file, even for a server that has logged for hours.
-async function readTail(file: FileHandle): Promise<string> {
+async function readTail(file: FileHandle) {
   const { size } = await file.stat();
   // A few extra bytes let truncateTail discard a partial UTF-8 character at the start.
   const length = Math.min(size, DEFAULT_MAX_BYTES + 4);
   const { buffer, bytesRead } = await file.read(Buffer.alloc(length), 0, length, size - length);
   const tail = truncateTail(buffer.toString("utf8", 0, bytesRead));
   const text = stripVTControlCharacters(tail.content).replace(/[\x00-\x08\x0b-\x1f]/g, "");
-  return `${tail.truncated || size > length ? "[Output truncated; showing tail]\n" : ""}${text || "(no output)"}`;
+  return { output: text, truncated: tail.truncated || size > length };
 }
 
 interface JobResult {
   exitCode?: number;
   text: string;
+  output: string;
+  truncated: boolean;
+  isError: boolean;
 }
 
 function completionMessage(id: string, command: string, path: string, result: JobResult): string {
@@ -69,6 +75,7 @@ async function runToLog(file: FileHandle, controller: AbortController, run: Run)
   });
   let status: string;
   let exitCode: number | undefined;
+  let isError = true;
   try {
     const result = await run(controller.signal, function onData(this: unknown, data) {
       if (!stream.writable || stream.write(data)) return;
@@ -82,7 +89,8 @@ async function runToLog(file: FileHandle, controller: AbortController, run: Run)
     const value = result.structuredContent;
     const code = value && typeof value === "object" && "exit_code" in value ? value.exit_code : undefined;
     if (typeof code === "number") exitCode = code;
-    status = result.isError ? "failed" : "completed";
+    isError = result.isError === true || (exitCode !== undefined && exitCode !== 0);
+    status = isError ? "failed" : "completed";
     if (exitCode !== undefined) status += ` (exit code ${exitCode})`;
   } catch (error) {
     status = `failed: ${error instanceof Error ? error.message : String(error)}`;
@@ -92,7 +100,9 @@ async function runToLog(file: FileHandle, controller: AbortController, run: Run)
   }
   try {
     if (writeError) throw writeError;
-    return { exitCode, text: `${status}\n\n${await readTail(file)}` };
+    const { output, truncated } = await readTail(file);
+    const text = `${status}\n\n${truncated ? "[Output truncated; showing tail]\n" : ""}${output || "(no output)"}`;
+    return { exitCode, isError, output, truncated, text };
   } finally {
     stream.destroy();
   }
@@ -101,6 +111,7 @@ async function runToLog(file: FileHandle, controller: AbortController, run: Run)
 /** One registry per extension session, shared across /timeout tool re-registrations. */
 export class BackgroundJobs {
   private readonly jobs = new Map<string, Job>();
+  private readonly stopping = new Set<Promise<JobResult>>();
   private readonly pi?: Pick<ExtensionAPI, "sendMessage">;
   private closed = false;
 
@@ -108,7 +119,9 @@ export class BackgroundJobs {
     this.pi = pi;
   }
 
-  async start(input: { command: string; timeout?: number }, signal: AbortSignal | undefined, run: Run) {
+  async start(
+    input: { command: string; timeout?: number }, signal: AbortSignal | undefined, run: Run,
+  ): Promise<AgentToolResult<BashToolDetails & { jobId?: string }>> {
     if (input.timeout !== undefined && !isValidTimeoutSeconds(input.timeout)) {
       throw new Error("Invalid timeout: expected a positive number of seconds within Pi's timeout limit");
     }
@@ -123,14 +136,69 @@ export class BackgroundJobs {
       throw new Error("Command aborted");
     }
 
-    // The tool call ends now. Only this session (not the original turn's signal) owns the job.
     const controller = new AbortController();
+    const started = performance.now();
+    let timer: NodeJS.Timeout | undefined;
+    let endWait: () => void;
+    const windowElapsed = new Promise<void>((resolve) => {
+      endWait = resolve;
+      timer = setTimeout(resolve, STARTUP_WINDOW_MS);
+    });
+    const cancel = () => {
+      controller.abort();
+      endWait();
+    };
+    let cancelledByCaller = false;
+    const listener = signal && addAbortListener(signal, () => {
+      cancelledByCaller = true;
+      cancel();
+    });
     const command = JSON.stringify(input.command.length > 200 ? `${input.command.slice(0, 200)}…` : input.command);
-    const done = runToLog(file, controller, run)
-      .finally(() => file.close())
+    // Register before invoking custom operations, which can synchronously stop the session.
+    const done = Promise.resolve()
+      .then(() => {
+        if (controller.signal.aborted) throw new Error("Command aborted");
+        return runToLog(file, controller, run);
+      })
+      .finally(async () => {
+        await file.close();
+        // A cancelled launch never handed the caller a receipt or a log path.
+        if (cancelledByCaller) await unlink(fullOutputPath);
+      })
       .catch((error: unknown): JobResult => ({
         text: `Could not capture command output: ${String(error)}`,
-      }))
+        output: "", truncated: false, isError: true,
+      }));
+    this.jobs.set(id, { id, command, fullOutputPath, cancel, done });
+
+    // Commit to one delivery path without another await. Cancellation wins until
+    // the turn listener is removed, even if the timer fired in the same turn.
+    const inline = await Promise.race([done, windowElapsed]);
+    clearTimeout(timer);
+    listener?.[Symbol.dispose]();
+    if (cancelledByCaller) {
+      // Reject immediately, but let shutdown() wait for process and log cleanup.
+      void done.then(() => this.jobs.delete(id));
+      throw new Error("Command aborted");
+    }
+    if (!this.jobs.has(id)) throw new Error("Command aborted");
+    const wallTime = Math.round((performance.now() - started) / 100) / 10;
+    if (inline) {
+      this.jobs.delete(id);
+      const text = inline.truncated ? `${inline.text}\nFull output: ${fullOutputPath}` : inline.text;
+      return {
+        content: [{ type: "text" as const, text }],
+        details: { fullOutputPath },
+        isError: inline.isError,
+        structuredContent: inline.exitCode === undefined ? undefined : {
+          output: inline.output, truncated: inline.truncated, full_output_path: fullOutputPath,
+          exit_code: inline.exitCode, wall_time_seconds: wallTime,
+        },
+      };
+    }
+
+    // Only jobs that outlive the startup window can trigger a follow-up turn.
+    void done
       .then((result) => {
         if (!this.jobs.delete(id)) return;
         this.pi?.sendMessage(
@@ -147,7 +215,6 @@ export class BackgroundJobs {
         // A disposed Pi runtime can reject delivery after the tool call has already returned.
         console.warn(`Could not deliver background bash result ${id}: ${String(error)}`);
       });
-    this.jobs.set(id, { id, command, fullOutputPath, controller, done });
 
     const output = [
       `Started background bash job ${id}${input.timeout === undefined ? "" : ` (timeout ${input.timeout}s)`}.`,
@@ -165,7 +232,7 @@ export class BackgroundJobs {
         output,
         truncated: false,
         exit_code: null,
-        wall_time_seconds: 0,
+        wall_time_seconds: wallTime,
       },
     };
   }
@@ -181,13 +248,16 @@ export class BackgroundJobs {
     if (!job) return false;
     // Don't wake the agent for an intentional stop or after switching sessions.
     this.jobs.delete(id);
-    job.controller.abort();
+    this.stopping.add(job.done);
+    job.cancel();
     await job.done;
+    this.stopping.delete(job.done);
     return true;
   }
 
   async shutdown(): Promise<void> {
     this.closed = true;
-    await Promise.all(Array.from(this.jobs.keys(), (id) => this.stop(id)));
+    // /bg stop removes a job from the visible list before cleanup finishes.
+    await Promise.all([...this.stopping, ...Array.from(this.jobs.keys(), (id) => this.stop(id))]);
   }
 }

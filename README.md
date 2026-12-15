@@ -20,11 +20,11 @@ GitHub installation also works:
 pi install git:github.com/zhexusun10/pi-timeout
 ```
 
-## What's new in 0.3.0
+## What's new in 0.4.0
 
-- Want just the foreground timeout? Run `/bg off`, then `/new`. Use `/bg on` to restore background jobs for future sessions. Background jobs are enabled by default.
-- `/bg` shows both the current setting and the default for new sessions. You can also change the default in the `/timeout` menu.
-- Changing the default leaves the current session's `bash` schema untouched. Reloaded and resumed sessions keep their original background setting.
+- `background: true` now waits up to 500 ms for a result. Quick commands and startup errors return directly without an extra agent turn. Longer jobs still return a job ID and notify the agent when they finish.
+- If you call `bash` programmatically, check for `job_id` before expecting a follow-up. The 500 ms window does not stop the command or change its timeout.
+- Cancelling a launch stops the command without waiting for cleanup. Pi still waits for cleanup when shutting down, including jobs already being stopped with `/bg stop`.
 
 ## Foreground commands
 
@@ -49,7 +49,7 @@ Ask Pi to start a dev server in the background. The agent can call `bash` like t
 { "command": "npm run dev", "background": true }
 ```
 
-The call immediately returns a job ID and a private log path to the agent. The log combines stdout and stderr in the OS temporary directory (`pi-bash-<16 hex digits>.log`). A launch receipt (`job_id`, `full_output_path`, `exit_code: null` in structured results) does not mean the server is ready. Pi's TUI shows the command, not the launch receipt or the asynchronous `<background-result>` message. Both remain in the session context.
+The call waits up to 500 ms for a final result. If the result is ready, Pi returns it directly, including failures and timeouts, without a job ID or a follow-up turn. Otherwise, Pi returns a job ID and a private log path to the agent. The log combines stdout and stderr in the OS temporary directory (`pi-bash-<16 hex digits>.log`). A launch receipt (`job_id`, `full_output_path`, `exit_code: null` in structured results) does not mean the server is ready. Pi's TUI shows the command, not the launch receipt or the asynchronous `<background-result>` message. Both remain in the session context.
 
 **Background jobs have no default timeout.** To stop a job after a specific number of seconds, pass `timeout` explicitly:
 
@@ -59,7 +59,7 @@ The call immediately returns a job ID and a private log path to the agent. The l
 
 - `/bg` shows the current session's background setting, the default for new sessions, and running jobs with their log paths.
 - `/bg stop <id>` stops the process tree without sending a completion message or waking the agent. Use this for an intentional stop.
-- All other exits, including external signals and timeouts, send the output tail and log path to the agent and trigger a follow-up turn. No exit code is treated as a user stop.
+- Once a job ID is returned, all other exits, including external signals and timeouts, send the output tail and log path to the agent and trigger a follow-up turn. No exit code is treated as a user stop.
 - Quitting, reloading, or switching sessions stops remaining jobs without waking the agent. Logs stay in the temporary directory.
 
 ## Adjusting Bash settings in the TUI
