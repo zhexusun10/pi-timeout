@@ -158,7 +158,8 @@ describe("bash tool execution with default timeout", () => {
     };
     const tool = createDefaultTimeoutBashToolDefinition(options);
     const native = createBashToolDefinition(dummyCtx.cwd, options.baseOptions);
-    assert.equal(tool.description, native.description);
+    assert.equal(tool.description, native.description.replace("50KB", "20 KiB"));
+    assert.match(tool.description, /2000 lines or 20 KiB/);
     assert.deepEqual(tool.outputSchema, native.outputSchema);
     assert.deepEqual(tool.promptGuidelines, native.promptGuidelines);
     assert.deepEqual(Object.keys(tool.parameters.properties), ["command", "timeout"]);

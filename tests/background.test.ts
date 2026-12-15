@@ -8,7 +8,6 @@ import { describe, it, type TestContext } from "node:test";
 import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import {
   type BashToolOptions,
-  DEFAULT_MAX_BYTES,
   type ExtensionAPI,
   type ExtensionToolContext,
   initTheme,
@@ -212,7 +211,7 @@ describe("background bash", { timeout: 12000 }, () => {
   });
 
   it("preserves custom operations and delivers one bounded tail on fast nonzero exit", async (t) => {
-    const output = `first\n${"x".repeat(DEFAULT_MAX_BYTES + 10)}\nlast\n`;
+    const output = `first\n${"x".repeat(20 * 1024 + 10)}\nlast\n`;
     const seen: unknown[] = [];
     const { start, messages, tool } = setup(t, {
       spawnHook: (spawn) => ({ ...spawn, command: `hook:${spawn.command}` }),
@@ -259,7 +258,9 @@ describe("background bash", { timeout: 12000 }, () => {
     await completion;
     assert.ok(pauses > 0);
     assert.deepEqual(await readFile(path), Buffer.concat(chunks));
-    assert.match(String(messages[0]![0].content), /Output truncated/);
+    const notice = String(messages[0]![0].content);
+    assert.match(notice, /Output truncated/);
+    assert.equal(notice.match(/`+/)?.[0].length, 20 * 1024);
   });
 
   it("returns fast success inline without registering a follow-up", async (t) => {

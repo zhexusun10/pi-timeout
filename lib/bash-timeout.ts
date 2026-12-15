@@ -5,6 +5,7 @@ import {
   type BashToolOptions,
   createBashToolDefinition,
   createLocalBashOperations,
+  DEFAULT_MAX_LINES,
   getAgentDir,
   ProjectTrustStore,
   SettingsManager,
@@ -12,6 +13,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type, type TObject } from "typebox";
 import { BackgroundJobs, backgroundOutputSchema } from "./background.ts";
+import { BASH_MAX_BYTES, runForeground } from "./bash-output.ts";
 
 const BASH_TIMEOUT_STATUS_PATTERN = /(^|\n\n)(Command timed out after [^\n]+)$/;
 
@@ -116,7 +118,11 @@ export function createDefaultTimeoutBashToolDefinition(
     return { cwd, config, tool: createBase(cwd, config) };
   };
   let base = resolveBase(options.cwd);
-  const { renderResult, description, parameters } = base.tool;
+  const { renderResult, parameters } = base.tool;
+  // Pi's tool description uses its built-in limit even when truncateTail gets a custom budget.
+  const description = "Execute a bash command in the current working directory. Returns stdout and stderr. " +
+    `Output is truncated to last ${DEFAULT_MAX_LINES} lines or ${BASH_MAX_BYTES / 1024} KiB (whichever is hit first). ` +
+    "If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.";
   const defaultTimeout = options.getDefaultTimeoutSeconds();
 
   return {
@@ -162,14 +168,12 @@ export function createDefaultTimeoutBashToolDefinition(
       }
 
       const configuredDefault = options.getDefaultTimeoutSeconds();
-      if (configuredDefault === null || params.timeout !== undefined) {
-        return tool.execute(toolCallId, params, signal, onUpdate, ctx);
-      }
-
+      const useDefault = configuredDefault !== null && params.timeout === undefined;
+      const input = useDefault ? { ...params, timeout: configuredDefault } : params;
       try {
-        return await tool.execute(toolCallId, { ...params, timeout: configuredDefault }, signal, onUpdate, ctx);
+        return await runForeground((update) => tool.execute(toolCallId, input, signal, update, ctx), onUpdate);
       } catch (err) {
-        if (err instanceof Error) {
+        if (useDefault && err instanceof Error) {
           const rewritten = prefixDefaultTimeoutMessage(err.message);
           if (rewritten !== err.message) {
             throw new Error(rewritten, { cause: err });

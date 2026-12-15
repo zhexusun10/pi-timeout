@@ -188,7 +188,7 @@ describe("pi-timeout extension", () => {
       const native = createBashToolDefinition(disableRun.ctx.cwd);
       const nativeTimeout = native.parameters.properties.timeout as { description?: string };
       assert.equal(getTimeoutDescription(harness.tools), nativeTimeout.description);
-      assert.equal(harness.tools.get("bash")?.description, `${native.description} ${backgroundDescription}`);
+      assert.equal(harness.tools.get("bash")?.description, `${native.description.replace("50KB", "20 KiB")} ${backgroundDescription}`);
       assert.deepEqual(readTimeoutSettings(settingsPath), { version: 1, defaultTimeoutSeconds: null, backgroundEnabled: true });
 
       // Reset via TUI
@@ -349,7 +349,7 @@ describe("pi-timeout extension", () => {
         const initialModelBash = session.agent.state.tools.find((t) => t.name === "bash");
         const initialModelProps = (initialModelBash?.parameters as { properties?: Record<string, { description?: string }> } | undefined)?.properties;
         assert.equal(initialModelProps?.timeout?.description, formatTimeoutFieldDescription(120));
-        assert.equal(initialModelBash?.description, `${native.description} ${backgroundDescription}`);
+        assert.equal(initialModelBash?.description, `${native.description.replace("50KB", "20 KiB")} ${backgroundDescription}`);
 
         const timeoutCmd = session.extensionRunner.getCommand(TIMEOUT_COMMAND_NAME);
         assert.ok(timeoutCmd, "Expected /timeout command in session");
@@ -394,7 +394,7 @@ describe("pi-timeout extension", () => {
       try {
         const active = () => session.agent.state.tools.find((tool) => tool.name === "bash")!;
         const before = active();
-        assert.equal(before.description, native.description);
+        assert.equal(before.description, native.description.replace("50KB", "20 KiB"));
         assert.deepEqual(before.outputSchema, native.outputSchema);
         assert.doesNotMatch(JSON.stringify(before.parameters), /background/i);
         assert.match(JSON.stringify(before.parameters), /default 120s/);

@@ -9,11 +9,10 @@ import { stripVTControlCharacters } from "node:util";
 import {
   type AgentToolResult,
   type BashToolDetails,
-  DEFAULT_MAX_BYTES,
   type ExtensionAPI,
-  truncateTail,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { BASH_MAX_BYTES, bashTail } from "./bash-output.ts";
 import { isValidTimeoutSeconds } from "./config.ts";
 
 export const backgroundOutputSchema = Type.Object({
@@ -41,9 +40,9 @@ interface Job {
 async function readTail(file: FileHandle) {
   const { size } = await file.stat();
   // A few extra bytes let truncateTail discard a partial UTF-8 character at the start.
-  const length = Math.min(size, DEFAULT_MAX_BYTES + 4);
+  const length = Math.min(size, BASH_MAX_BYTES + 4);
   const { buffer, bytesRead } = await file.read(Buffer.alloc(length), 0, length, size - length);
-  const tail = truncateTail(buffer.toString("utf8", 0, bytesRead));
+  const tail = bashTail(buffer.toString("utf8", 0, bytesRead));
   const text = stripVTControlCharacters(tail.content).replace(/[\x00-\x08\x0b-\x1f]/g, "");
   return { output: text, truncated: tail.truncated || size > length };
 }

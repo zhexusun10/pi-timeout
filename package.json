@@ -1,6 +1,6 @@
 {
   "name": "pi-simple-timeout",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Pi coding agent extension with a configurable foreground bash timeout (120s by default) and optional background jobs with logs and completion notifications.",
   "type": "module",
   "license": "MIT",
