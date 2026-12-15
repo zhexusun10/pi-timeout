@@ -122,7 +122,7 @@ describe("background bash", { timeout: 12000 }, () => {
     assert.equal(notice.display, false);
     assert.ok(String(notice.content).startsWith(`<background-result id="${id}" exit_code="0">\n`));
     assert.match(String(notice.content), /completed \(exit code 0\)[\s\S]*ready\ndone\s*<\/background-result>$/);
-    assert.deepEqual(delivery, { triggerTurn: true, deliverAs: "followUp" });
+    assert.deepEqual(delivery, { triggerTurn: true, deliverAs: "steer" });
     assert.equal(await jobs.stop(id), false);
   });
 
@@ -176,7 +176,7 @@ describe("background bash", { timeout: 12000 }, () => {
     await completion;
     const [notice, delivery] = messages[0]!;
     assert.equal(notice.display, false);
-    assert.equal(delivery?.triggerTurn, true);
+    assert.deepEqual(delivery, { triggerTurn: true, deliverAs: "steer" });
     const text = String(notice.content);
     assert.match(text, /^<background-result id="[a-f0-9]+">[\s\S]*<\/background-result>$/);
     assert.match(text, /Command timed out after 1 seconds/);
@@ -193,7 +193,7 @@ describe("background bash", { timeout: 12000 }, () => {
       assert.equal(messages.length, 1);
       const [notice, delivery] = messages[0]!;
       assert.equal(notice.display, false);
-      assert.deepEqual(delivery, { triggerTurn: true, deliverAs: "followUp" });
+      assert.deepEqual(delivery, { triggerTurn: true, deliverAs: "steer" });
       const text = String(notice.content);
       assert.ok(text.startsWith(`<background-result id="${id}" exit_code="${exitCode}">`));
       assert.ok(text.includes(`failed (exit code ${exitCode})\n\n`));

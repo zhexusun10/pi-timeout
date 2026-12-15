@@ -224,7 +224,8 @@ export class BackgroundJobs {
       };
     }
 
-    // Only jobs that outlive the startup window can trigger a follow-up turn.
+    // Steer at the next tool-batch boundary instead of waiting for the whole
+    // agent loop to stop. triggerTurn also wakes an idle session.
     void done
       .then((result) => {
         if (!this.jobs.delete(id)) return;
@@ -235,7 +236,7 @@ export class BackgroundJobs {
             display: false,
             details: { jobId: id, fullOutputPath },
           },
-          { triggerTurn: true, deliverAs: "followUp" },
+          { triggerTurn: true, deliverAs: "steer" },
         );
       })
       .catch((error: unknown) => {
