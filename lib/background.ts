@@ -49,20 +49,48 @@ async function readTail(file: FileHandle) {
 
 interface JobResult {
   exitCode?: number;
-  text: string;
+  status: string;
   output: string;
   truncated: boolean;
   isError: boolean;
 }
 
+const TRUNCATED = "[Output truncated; showing tail]\n";
+const XML_ENTITIES = new Map([["&", "&amp;"], ["<", "&lt;"], [">", "&gt;"]]);
+
+function escapeXml(text: string): string {
+  return text.replace(/[&<>]/g, (char) => XML_ENTITIES.get(char)!);
+}
+
 function completionMessage(id: string, command: string, path: string, result: JobResult): string {
   const exit = result.exitCode === undefined ? "" : ` exit_code="${result.exitCode}"`;
-  // Keep arbitrary command text and output inside the notification, even if they contain its closing tag.
-  const body = `Command: ${command}\nFull output: ${path}\n${result.text}`
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;");
-  return `<background-result id="${id}"${exit}>\n${body}\n</background-result>`;
+  const open = `<background-result id="${id}"${exit}>\n`;
+  const close = "\n</background-result>";
+  const header = open + escapeXml(`Command: ${command}\nFull output: ${path}\n`);
+  const prefix = header + escapeXml(result.status) + "\n\n";
+  const budget = BASH_MAX_BYTES - Buffer.byteLength(prefix + close);
+  // A custom operation's exception can itself exceed the entire message budget.
+  if (budget < Buffer.byteLength(TRUNCATED)) {
+    const note = "[Job details truncated]" + close;
+    return (Buffer.byteLength(header + note) <= BASH_MAX_BYTES ? header : open) + note;
+  }
+
+  const output = result.output || "(no output)";
+  const escaped = escapeXml(output);
+  let excess = Buffer.byteLength(escaped) - budget;
+  if (!result.truncated && excess <= 0) return prefix + escaped + close;
+
+  // Remove whole source code points at their escaped cost. Slicing the encoded
+  // string by byte count alone could split a UTF-8 character or an XML entity.
+  excess += Buffer.byteLength(TRUNCATED);
+  let offset = 0;
+  for (const char of output) {
+    if (excess <= 0) break;
+    const encoded = XML_ENTITIES.get(char) ?? char;
+    excess -= Buffer.byteLength(encoded);
+    offset += encoded.length;
+  }
+  return prefix + TRUNCATED + escaped.slice(offset) + close;
 }
 
 async function runToLog(file: FileHandle, controller: AbortController, run: Run): Promise<JobResult> {
@@ -100,8 +128,7 @@ async function runToLog(file: FileHandle, controller: AbortController, run: Run)
   try {
     if (writeError) throw writeError;
     const { output, truncated } = await readTail(file);
-    const text = `${status}\n\n${truncated ? "[Output truncated; showing tail]\n" : ""}${output || "(no output)"}`;
-    return { exitCode, isError, output, truncated, text };
+    return { exitCode, isError, output, truncated, status };
   } finally {
     stream.destroy();
   }
@@ -165,7 +192,7 @@ export class BackgroundJobs {
         if (cancelledByCaller) await unlink(fullOutputPath);
       })
       .catch((error: unknown): JobResult => ({
-        text: `Could not capture command output: ${String(error)}`,
+        status: `Could not capture command output: ${String(error)}`,
         output: "", truncated: false, isError: true,
       }));
     this.jobs.set(id, { id, command, fullOutputPath, cancel, done });
@@ -184,7 +211,8 @@ export class BackgroundJobs {
     const wallTime = Math.round((performance.now() - started) / 100) / 10;
     if (inline) {
       this.jobs.delete(id);
-      const text = inline.truncated ? `${inline.text}\nFull output: ${fullOutputPath}` : inline.text;
+      const output = inline.output || "(no output)";
+      const text = `${inline.status}\n\n` + (inline.truncated ? `${TRUNCATED}${output}\nFull output: ${fullOutputPath}` : output);
       return {
         content: [{ type: "text" as const, text }],
         details: { fullOutputPath },

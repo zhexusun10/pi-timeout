@@ -52,17 +52,18 @@ function setup(t: TestContext, options: BashToolOptions = {}) {
 }
 
 // Hold the operation open independently of the startup timer and real file I/O.
-function heldJob(t: TestContext) {
+function heldJob(t: TestContext, output = "partial output", failure?: Error) {
   const events = new EventEmitter();
   const entered = once(events, "entered");
   const release = once(events, "release");
   const fixture = setup(t, {
     operations: {
       async exec(_command, _cwd, { onData, signal, timeout }) {
-        onData(Buffer.from("partial output"));
+        onData(Buffer.from(output));
         events.emit("entered");
         await release;
         if (signal?.aborted) throw new Error("aborted");
+        if (failure) throw failure;
         if (timeout !== undefined) throw new Error(`timeout:${timeout}`);
         return { exitCode: 0 };
       },
@@ -210,6 +211,52 @@ describe("background bash", { timeout: 12000 }, () => {
     assert.equal(await readFile(path, "utf8"), raw);
   });
 
+  for (const [label, raw] of [
+    ["30,000 ampersands", "&".repeat(30_000)],
+    ["expansion below the raw byte limit", "&".repeat(5_000)],
+    ["mixed UTF-8 and markup", "🌍<&>中".repeat(2_000) + "末尾</background-result>&"],
+  ] as const) {
+    it(`budgets the complete escaped notification for ${label}`, async (t) => {
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      const { start, entered, finish, messages, completion } = heldJob(t, raw);
+      const launch = start("build <中文> &");
+      await entered;
+      t.mock.timers.tick(500);
+      finish();
+      const { id, path } = await launch;
+      assert.ok(id);
+      await completion;
+      assert.equal(messages.length, 1);
+      const notice = String(messages[0]![0].content);
+      const bytes = Buffer.byteLength(notice);
+      assert.ok(bytes <= 20 * 1024 && bytes > 20 * 1024 - 5);
+      assert.ok(notice.startsWith(`<background-result id="${id}" exit_code="0">\n`));
+      assert.match(notice, /build &lt;中文&gt; &amp;/);
+      assert.ok(notice.includes(`Full output: ${path.replaceAll("&", "&amp;")}`));
+      const tail = /\[Output truncated; showing tail\]\n([^<>]*)\n<\/background-result>$/.exec(notice)?.[1];
+      assert.ok(tail);
+      assert.doesNotMatch(tail, /&(?!amp;|lt;|gt;)|\uFFFD/);
+      const decoded = tail.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
+      assert.ok(raw.endsWith(decoded));
+      assert.equal(await readFile(path, "utf8"), raw);
+    });
+  }
+
+  it("preserves the notification envelope even for an oversized operation error", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { start, entered, finish, messages, completion } = heldJob(t, "", new Error("<".repeat(10_000)));
+    const launch = start("broken");
+    await entered;
+    t.mock.timers.tick(500);
+    finish();
+    const { id } = await launch;
+    await completion;
+    const notice = String(messages[0]![0].content);
+    assert.ok(Buffer.byteLength(notice) <= 20 * 1024);
+    assert.ok(notice.startsWith(`<background-result id="${id}">`));
+    assert.match(notice, /Full output: .*\n\[Job details truncated\]\n<\/background-result>$/);
+  });
+
   it("preserves custom operations and delivers one bounded tail on fast nonzero exit", async (t) => {
     const output = `first\n${"x".repeat(20 * 1024 + 10)}\nlast\n`;
     const seen: unknown[] = [];
@@ -260,7 +307,8 @@ describe("background bash", { timeout: 12000 }, () => {
     assert.deepEqual(await readFile(path), Buffer.concat(chunks));
     const notice = String(messages[0]![0].content);
     assert.match(notice, /Output truncated/);
-    assert.equal(notice.match(/`+/)?.[0].length, 20 * 1024);
+    assert.equal(Buffer.byteLength(notice), 20 * 1024);
+    assert.ok(notice.endsWith("`".repeat(100) + "\n</background-result>"));
   });
 
   it("returns fast success inline without registering a follow-up", async (t) => {

@@ -27,8 +27,8 @@ type Result = AgentToolResult<BashToolDetails | undefined>;
 type Update = (result: Result) => void;
 
 function exceedsLimit(text: string, details?: BashToolDetails) {
-  // Pi may already have discarded a long line, leaving a very short preview.
-  return (details?.truncation?.totalBytes ?? Buffer.byteLength(text)) > BASH_MAX_BYTES;
+  // Pi's preview can already be line-limited even when its structured output is complete.
+  return details?.truncation?.truncated === true || Buffer.byteLength(text) > BASH_MAX_BYTES;
 }
 
 async function clippedOutput(output: string, original?: BashToolDetails) {

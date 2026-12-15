@@ -47,7 +47,7 @@ Suppose `npm test` accidentally starts in watch mode. The agent expected a final
 | --- | --- | --- |
 | [Codex CLI 0.177.4](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/tools/handlers/shell_spec.rs#L14-L18) · resumable `exec_command` | After the default 10-second `yield_time_ms` wait, a running command can return a session ID. [`write_stdin`](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/tools/handlers/shell_spec.rs#L98-L127) can collect more output or send input. | Interactive programs where the agent needs to keep talking to the process. |
 | [OpenCode 2.5.1](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/tool/plugin/shell.ts#L34-L86) · direct shell calls | After 120 seconds, the foreground command [moves to the background](https://github.com/anomalyco/opencode/pull/63699). The agent gets a notification when it exits. | A genuinely slow build can finish even if the agent underestimated its runtime. |
-| **pi-timeout 0.4.1** · Pi `bash` | After 120 seconds, Pi stops the foreground command and reports `Default timeout: Command timed out after 120 seconds`. | An accidental watcher doesn't keep rerunning tests on every subsequent edit. |
+| **pi-timeout 0.4.2** · Pi `bash` | After 120 seconds, Pi stops the foreground command and reports `Default timeout: Command timed out after 120 seconds`. | An accidental watcher doesn't keep rerunning tests on every subsequent edit. |
 
 For non-interactive tests, we prefer Pi's agent to get a 30-second test result in **one `bash` call**, without choosing a yield interval or managing a terminal session. If the tests hang, the deadline still applies. The cost is that an unexpectedly slow three-minute build also stops at two minutes. Give that build a longer `timeout` rather than raising the limit for every command.
 
@@ -62,7 +62,9 @@ The TUI hides the receipt and asynchronous `<background-result>` message; both r
 
 ### Output and cleanup
 
-Foreground and background commands show the last **20 KiB or 2,000 lines** of output, whichever limit is reached first. When the output is truncated, Pi includes the full log path so the agent can search it with `grep` instead of loading the entire log into context. The limit applies to the preview, not the file.
+Foreground and background commands show up to the last **20 KiB or 2,000 lines** of output, whichever limit is reached first. For asynchronous notifications, the 20 KiB budget includes XML escaping, metadata, and the closing tag, so the visible tail may be shorter.
+
+For foreground and quick background results, `structuredContent.truncated` is `true` when either limit cuts the output. Use `full_output_path` to search the complete log with `grep` instead of loading it into context. The limits apply to the preview, not the file.
 
 Background jobs stream output to a private log in the OS temporary directory (`pi-bash-<16 hex digits>.log`). If the log writer falls behind, the extension pauses the local output pipe until the writer catches up. It reads only the tail for the notification.
 
@@ -70,7 +72,7 @@ Background jobs stream output to a private log in the OS temporary directory (`p
 - `/bg stop <id>` stops the process tree without waking the agent. External signals and timeouts still trigger a follow-up for jobs that returned an ID.
 - Cancelling during startup stops the command. After Pi returns a job ID, the job belongs to the session and survives the end of the calling turn. Quitting, reloading, or switching sessions stops remaining jobs and waits for cleanup without waking the agent. Logs stay in the temporary directory.
 
-The [background tests](https://github.com/zhexusun10/pi-timeout/blob/v0.4.1/tests/background.test.ts) exercise the 499/500/501 ms boundary, cancellation during startup, and slow cleanup. The [foreground output tests](https://github.com/zhexusun10/pi-timeout/blob/v0.4.1/tests/bash-output.test.ts) check the 20 KiB boundary, UTF-8, and access to full logs on failure.
+The [background tests](https://github.com/zhexusun10/pi-timeout/blob/v0.4.2/tests/background.test.ts) exercise the 499/500/501 ms boundary, cancellation, cleanup, and escaped notification size. The [output tests](https://github.com/zhexusun10/pi-timeout/blob/v0.4.2/tests/bash-output.test.ts) check both limits, UTF-8, and access to full logs on failure.
 
 ## Adjusting Bash settings in the TUI
 

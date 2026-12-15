@@ -89,6 +89,41 @@ describe("foreground Bash output", () => {
     });
   }
 
+  for (const lines of [2000, 2001, 2500]) {
+    it(`agrees on foreground and quick background results for ${lines} short lines`, async (t) => {
+      const output = `first\n${"x\n".repeat(lines - 2)}last\n`;
+      assert.ok(Buffer.byteLength(output) < limit);
+      const tool = foreground(async (_cmd, _cwd, { onData }) => {
+        onData(Buffer.from(output));
+        return { exitCode: 0 };
+      });
+      const expected = truncateTail(output, { maxBytes: limit });
+      for (const background of [false, true]) {
+        let nativePath: string | undefined;
+        const result = await tool.execute("lines", { command: "test", background }, undefined, (update) => {
+          nativePath = update.details?.fullOutputPath;
+        }, ctx);
+        const path = result.details?.fullOutputPath;
+        if (path) t.after(() => rm(path, { force: true }));
+        assert.equal(result.details?.jobId, undefined);
+        assert.ok(Check(tool.outputSchema!, result.structuredContent));
+        const value = result.structuredContent as { output: string; truncated: boolean; full_output_path?: string };
+        assert.equal(value.truncated, lines > 2000);
+        assert.equal(value.output, expected.content);
+        if (lines > 2000) {
+          assert.ok(path);
+          assert.equal(value.full_output_path, path);
+          assert.equal(await readFile(path, "utf8"), output);
+          if (!background) {
+            assert.equal(path, nativePath);
+            assert.equal(result.details?.truncation?.truncatedBy, "lines");
+            assert.equal(result.details?.truncation?.totalLines, lines);
+          }
+        }
+      }
+    });
+  }
+
   it("preserves UTF-8, empty lines, and a failing exit status", async (t) => {
     const output = "开".repeat(9000) + "\n\n最后一行";
     const tool = foreground(async (_cmd, _cwd, { onData }) => {
