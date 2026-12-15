@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type { BashOperations, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import { type BashOperations, createBashToolDefinition, type ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { DEFAULT_BASH_TIMEOUT_SECONDS } from "../lib/config.ts";
 import {
   createBashTimeoutSchema,
   createDefaultTimeoutBashToolDefinition,
@@ -12,16 +14,38 @@ const dummyCtx = { cwd: process.cwd() } as ExtensionToolContext;
 
 describe("bash timeout schema and message formatting", () => {
   it("formats the timeout field description for default, custom, and disabled timeouts", () => {
-    assert.equal(formatTimeoutFieldDescription(180), "Timeout in seconds (optional, default 180s)");
-    assert.equal(formatTimeoutFieldDescription(45), "Timeout in seconds (optional, default 45s)");
-    assert.equal(formatTimeoutFieldDescription(null), "Timeout in seconds (optional, no default timeout)");
-
-    const schema = createBashTimeoutSchema(180);
-    assert.equal((schema.properties.command as { description?: string }).description, "Shell command to execute");
+    const defaultDescription = "Timeout in seconds (optional, default 120s for foreground commands, no default for background commands).";
+    assert.equal(formatTimeoutFieldDescription(DEFAULT_BASH_TIMEOUT_SECONDS), defaultDescription);
     assert.equal(
-      (schema.properties.timeout as { description?: string }).description,
-      "Timeout in seconds (optional, default 180s)",
+      formatTimeoutFieldDescription(45),
+      "Timeout in seconds (optional, default 45s for foreground commands, no default for background commands).",
     );
+    const native = createBashToolDefinition(dummyCtx.cwd).parameters.properties.timeout as { description?: string };
+    assert.equal(formatTimeoutFieldDescription(null), native.description);
+
+    const schema = createBashTimeoutSchema(DEFAULT_BASH_TIMEOUT_SECONDS);
+    assert.equal((schema.properties.command as { description?: string }).description, "Shell command to execute");
+    assert.equal((schema.properties.timeout as { description?: string }).description, defaultDescription);
+    assert.equal(
+      (schema.properties.background as { description?: string }).description,
+      "Run the command in the background and return immediately (useful for dev servers and long-running builds). " +
+        "You do not need to use '&' at the end of the command when using this parameter. " +
+        "You will be notified when it completes. DO NOT poll for completion.",
+    );
+  });
+
+  it("reuses Pi's timeout field verbatim when disabled and never mutates the native schema", () => {
+    const native = createBashToolDefinition(dummyCtx.cwd).parameters;
+    const timeout = Type.With(native.properties.timeout, { description: "Timeout in seconds (optional)", minimum: 1 });
+    const parameters = Type.Object({ ...native.properties, timeout });
+    const enabled = createBashTimeoutSchema(120, parameters);
+    assert.deepEqual(enabled.required, ["command"]);
+    assert.deepEqual(enabled.properties.timeout, { ...timeout, description: formatTimeoutFieldDescription(120) });
+    const disabled = createBashTimeoutSchema(null, parameters);
+    assert.equal(disabled.properties.timeout, timeout);
+    assert.deepEqual(disabled.properties.background, enabled.properties.background);
+    assert.equal(timeout.description, "Timeout in seconds (optional)");
+    assert.deepEqual(disabled.required, ["command"]);
   });
 
   it("prefixes default timeout status cleanly without affecting non-timeout messages", () => {
@@ -64,7 +88,7 @@ describe("bash tool execution with default timeout", () => {
 
     const tool = createDefaultTimeoutBashToolDefinition({
       cwd: process.cwd(),
-      getDefaultTimeoutSeconds: () => 180,
+      getDefaultTimeoutSeconds: () => DEFAULT_BASH_TIMEOUT_SECONDS,
       baseOptions: { operations: ops, exposeSessionEnvironment: false },
     });
 
@@ -72,11 +96,11 @@ describe("bash tool execution with default timeout", () => {
       () => tool.execute("call-1", { command: "sleep 300" }, undefined, undefined, dummyCtx),
       (err: unknown) => {
         assert.ok(err instanceof Error);
-        assert.equal(err.message, "still working...\n\nDefault timeout: Command timed out after 180 seconds");
+        assert.equal(err.message, "still working...\n\nDefault timeout: Command timed out after 120 seconds");
         return true;
       },
     );
-    assert.equal(seenTimeout, 180);
+    assert.equal(seenTimeout, 120);
   });
 
   it("does NOT prefix Default timeout when agent explicitly specifies timeout", async () => {
@@ -90,7 +114,7 @@ describe("bash tool execution with default timeout", () => {
 
     const tool = createDefaultTimeoutBashToolDefinition({
       cwd: process.cwd(),
-      getDefaultTimeoutSeconds: () => 180,
+      getDefaultTimeoutSeconds: () => DEFAULT_BASH_TIMEOUT_SECONDS,
       baseOptions: { operations: ops, exposeSessionEnvironment: false },
     });
 
@@ -103,17 +127,17 @@ describe("bash tool execution with default timeout", () => {
       },
     );
 
-    // Even when explicit timeout equals default (180), it was explicitly requested by the model.
+    // An explicit timeout equal to the default is still an explicit choice.
     await assert.rejects(
-      () => tool.execute("call-3", { command: "sleep 300", timeout: 180 }, undefined, undefined, dummyCtx),
+      () => tool.execute("call-3", { command: "sleep 300", timeout: 120 }, undefined, undefined, dummyCtx),
       (err: unknown) => {
         assert.ok(err instanceof Error);
-        assert.equal(err.message, "Command timed out after 180 seconds");
+        assert.equal(err.message, "Command timed out after 120 seconds");
         return true;
       },
     );
 
-    assert.deepEqual(seenTimeouts, [15, 180]);
+    assert.deepEqual(seenTimeouts, [15, 120]);
   });
 
   it("passes undefined timeout when default timeout is disabled", async () => {

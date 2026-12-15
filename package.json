@@ -1,7 +1,7 @@
 {
   "name": "pi-simple-timeout",
-  "version": "0.1.0",
-  "description": "Pi coding agent extension that sets a configurable default timeout (180s) for the bash tool, updates the bash schema timeout description, prefixes default timeout returns, and lets users adjust the timeout in the TUI.",
+  "version": "0.2.0",
+  "description": "Pi coding agent extension with a configurable foreground bash timeout (120s by default) and opt-in background jobs with logs and completion notifications.",
   "type": "module",
   "license": "MIT",
   "author": "Jerry (zhexusun10)",
@@ -44,9 +44,9 @@
     "typebox": "*"
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "1.5.2",
-    "@earendil-works/pi-coding-agent": "1.5.2",
-    "@earendil-works/pi-tui": "1.5.2",
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@earendil-works/pi-tui": "1.10.0",
     "@types/node": "22.19.19",
     "typebox": "1.3.27",
     "typescript": "5.9.3"

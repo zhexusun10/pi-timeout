@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "
 import { dirname, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
-export const DEFAULT_BASH_TIMEOUT_SECONDS = 180;
+export const DEFAULT_BASH_TIMEOUT_SECONDS = 120;
 /** Matches Pi's built-in bash tool cap (`2_147_483_647 ms`). */
 export const MAX_BASH_TIMEOUT_SECONDS = 2_147_483.647;
 export const TIMEOUT_PRESETS = [30, 60, 120, 180, 300, 600] as const;
@@ -51,7 +51,7 @@ export function parseTimeoutInput(raw: string): ParseTimeoutResult {
   if (!match) {
     return {
       ok: false,
-      error: `Invalid timeout "${trimmed}". Enter positive seconds (e.g. 180, 90s, 5m), "default", or "off".`,
+      error: `Invalid timeout "${trimmed}". Enter positive seconds (e.g. ${DEFAULT_BASH_TIMEOUT_SECONDS}, 90s, 5m), "default", or "off".`,
     };
   }
 

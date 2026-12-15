@@ -13,8 +13,8 @@ import {
 } from "../lib/config.ts";
 
 describe("config parsing and formatting", () => {
-  it("defaults to 180 seconds", () => {
-    assert.equal(DEFAULT_BASH_TIMEOUT_SECONDS, 180);
+  it("defaults to 120 seconds", () => {
+    assert.equal(DEFAULT_BASH_TIMEOUT_SECONDS, 120);
   });
 
   it("parses seconds, minutes, hours, decimals, reset/default, and off/none", () => {
@@ -24,8 +24,8 @@ describe("config parsing and formatting", () => {
     assert.deepEqual(parseTimeoutInput("3m"), { ok: true, timeoutSeconds: 180 });
     assert.deepEqual(parseTimeoutInput("1.5 minutes"), { ok: true, timeoutSeconds: 90 });
     assert.deepEqual(parseTimeoutInput("1h"), { ok: true, timeoutSeconds: 3600 });
-    assert.deepEqual(parseTimeoutInput("default"), { ok: true, timeoutSeconds: 180 });
-    assert.deepEqual(parseTimeoutInput("RESET"), { ok: true, timeoutSeconds: 180 });
+    assert.deepEqual(parseTimeoutInput("default"), { ok: true, timeoutSeconds: 120 });
+    assert.deepEqual(parseTimeoutInput("RESET"), { ok: true, timeoutSeconds: 120 });
     assert.deepEqual(parseTimeoutInput("off"), { ok: true, timeoutSeconds: null });
     assert.deepEqual(parseTimeoutInput("none"), { ok: true, timeoutSeconds: null });
     assert.deepEqual(parseTimeoutInput("disabled"), { ok: true, timeoutSeconds: null });
@@ -48,15 +48,16 @@ describe("config parsing and formatting", () => {
 });
 
 describe("settings persistence", () => {
-  it("falls back to 180s when file is missing or invalid, and persists updates atomically", () => {
+  it("falls back to 120s when file is missing or invalid, and persists updates atomically", () => {
     const dir = mkdtempSync(join(tmpdir(), "pi-timeout-config-"));
     try {
       const file = join(dir, "pi-timeout.json");
 
-      assert.deepEqual(readTimeoutSettings(file), { version: 1, defaultTimeoutSeconds: 180 });
+      const defaults = { version: 1, defaultTimeoutSeconds: 120 };
+      assert.deepEqual(readTimeoutSettings(file), defaults);
 
-      assert.equal(writeTimeoutSettings({ version: 1, defaultTimeoutSeconds: 90 }, file), true);
-      assert.deepEqual(readTimeoutSettings(file), { version: 1, defaultTimeoutSeconds: 90 });
+      assert.equal(writeTimeoutSettings({ version: 1, defaultTimeoutSeconds: 180 }, file), true);
+      assert.deepEqual(readTimeoutSettings(file), { version: 1, defaultTimeoutSeconds: 180 });
 
       assert.equal(writeTimeoutSettings({ version: 1, defaultTimeoutSeconds: null }, file), true);
       assert.deepEqual(readTimeoutSettings(file), { version: 1, defaultTimeoutSeconds: null });
@@ -65,13 +66,13 @@ describe("settings persistence", () => {
       assert.deepEqual(readTimeoutSettings(file), { version: 1, defaultTimeoutSeconds: null });
 
       writeFileSync(file, "{not valid json", "utf8");
-      assert.deepEqual(readTimeoutSettings(file), { version: 1, defaultTimeoutSeconds: 180 });
+      assert.deepEqual(readTimeoutSettings(file), defaults);
 
       writeFileSync(file, JSON.stringify({ version: 2, defaultTimeoutSeconds: 60 }), "utf8");
-      assert.deepEqual(readTimeoutSettings(file), { version: 1, defaultTimeoutSeconds: 180 });
+      assert.deepEqual(readTimeoutSettings(file), defaults);
 
       writeFileSync(file, JSON.stringify({ version: 1, defaultTimeoutSeconds: -5 }), "utf8");
-      assert.deepEqual(readTimeoutSettings(file), { version: 1, defaultTimeoutSeconds: 180 });
+      assert.deepEqual(readTimeoutSettings(file), defaults);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -72,7 +72,7 @@ export function registerTimeoutCommand(
   controller: TimeoutCommandController,
 ): void {
   pi.registerCommand(TIMEOUT_COMMAND_NAME, {
-    description: `Configure default bash timeout (default: ${DEFAULT_BASH_TIMEOUT_SECONDS}s)`,
+    description: `Configure the foreground bash timeout (default: ${DEFAULT_BASH_TIMEOUT_SECONDS}s)`,
     getArgumentCompletions: (prefix) => {
       const q = prefix.trim().toLowerCase();
       const items = q
@@ -103,7 +103,7 @@ export function registerTimeoutCommand(
 
       const menu = buildMenu(current);
       const selected = await ctx.ui.select(
-        `Bash default timeout — current: ${formatTimeoutDetailed(current)}`,
+        `Foreground bash timeout — current: ${formatTimeoutDetailed(current)}`,
         menu.map((m) => m.label),
       );
       const picked = menu.find((m) => m.label === selected);
@@ -115,7 +115,7 @@ export function registerTimeoutCommand(
       }
 
       const raw = await ctx.ui.input(
-        "Enter default bash timeout (e.g. 180, 90s, 5m, reset, or off)",
+        `Enter default bash timeout (e.g. ${DEFAULT_BASH_TIMEOUT_SECONDS}, 90s, 5m, reset, or off)`,
         `${current ?? DEFAULT_BASH_TIMEOUT_SECONDS}s`,
       );
       if (raw === undefined) return;

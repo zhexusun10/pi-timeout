@@ -86,9 +86,8 @@ try {
         }
         if (result.type === "response" && result.command === "get_commands") {
           clearTimeout(timer);
-          resolveResult(
-            Boolean(result.success && result.data?.commands?.some((command) => command.name === "timeout")),
-          );
+          const names = result.data?.commands?.map((command) => command.name) ?? [];
+          resolveResult(result.success && names.includes("timeout") && names.includes("bg"));
         }
       }
     });
@@ -96,9 +95,9 @@ try {
   });
 
   if (!loaded) {
-    throw new Error("Package installed, but Pi did not load /timeout.");
+    throw new Error("Package installed, but Pi did not load both /timeout and /bg.");
   }
-  console.log(`PASS: ${requestedSource} installs, appears in pi list, and loads /timeout in offline RPC mode.`);
+  console.log(`PASS: ${requestedSource} installs, appears in pi list, and loads /timeout and /bg in offline RPC mode.`);
 } finally {
   if (child && child.exitCode === null && child.signalCode === null) {
     const closed = once(child, "close");

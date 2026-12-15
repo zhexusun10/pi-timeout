@@ -1,3 +1,8 @@
 node_modules/
 dist/
 *.tgz
+
+# Local upstream checkouts and Bash compatibility checklist
+/opencode/
+/pi/
+/AGENTS.md

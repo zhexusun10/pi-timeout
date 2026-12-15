@@ -1,18 +1,18 @@
 # pi-timeout
 
-A [Pi](https://github.com/earendil-works/pi) coding agent extension that adds a configurable default timeout (**180s** by default) to the built-in `bash` tool.
+A [Pi](https://github.com/earendil-works/pi) extension that adds a configurable foreground timeout (**120s** by default) and opt-in background jobs to the built-in `bash` tool.
 
 [![CI](https://github.com/zhexusun10/pi-timeout/actions/workflows/ci.yml/badge.svg)](https://github.com/zhexusun10/pi-timeout/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/pi-simple-timeout)](https://www.npmjs.com/package/pi-simple-timeout)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-## Installation
+## Install from [npm](https://www.npmjs.com/package/pi-simple-timeout)
 
 ```bash
 pi install npm:pi-simple-timeout
 ```
 
-Then start a new Pi session, or run `/reload` in an existing session.
+Already installed? Run `pi update npm:pi-simple-timeout`. Then start a new Pi session or run `/reload` in an existing session.
 
 GitHub installation also works:
 
@@ -20,27 +20,53 @@ GitHub installation also works:
 pi install git:github.com/zhexusun10/pi-timeout
 ```
 
-## What It Changes
+## What's new in 0.2.0
+
+- Ask Pi to start a dev server or a long build in the background. The agent can keep working and gets the result when the command exits. Use `/bg` to see running jobs and `/bg stop <id>` to stop one quietly.
+- The foreground default is now **120 seconds** (previously 180). Saved settings are preserved. Run `/timeout reset` to use the new default. Background jobs have no time limit unless you specify one.
+
+## Foreground commands
 
 | Area | Before (Pi built-in `bash`) | After (`pi-timeout`) |
 | --- | --- | --- |
-| `bash` schema `timeout` description | `Timeout in seconds (optional, no default timeout)` | `Timeout in seconds (optional, default 180s)` (updates live with your TUI setting) |
-| Agent omits `timeout` | Runs with no timeout | Times out after the configured default (`180s` by default) |
-| Return message on default timeout | — | `Default timeout: Command timed out after 180 seconds` |
+| `bash` schema `timeout` description | `Timeout in seconds (optional, no default timeout)` | `Timeout in seconds (optional, default 120s for foreground commands, no default for background commands).` (updates live with your TUI setting) |
+| Agent omits `timeout` | Runs with no timeout | Times out after the configured default (`120s` by default) |
+| Return message on default timeout | — | `Default timeout: Command timed out after 120 seconds` |
 | Agent specifies explicit `timeout` | `Command timed out after <N> seconds` | Unchanged (`Command timed out after <N> seconds`) |
 
-Built-in `bash` rendering, output truncation, `outputSchema`, `shellPath`, and `shellCommandPrefix` settings are preserved.
+Foreground commands keep Pi's rendering, output truncation and structured results. A timeout stops the command; it never moves a running command to the background. Both modes respect `shellPath` and `shellCommandPrefix`.
 
-## Adjusting the Timeout in TUI
+## Background commands
+
+Ask Pi to start a dev server in the background. The agent can call `bash` like this, without `nohup` or `&`:
+
+```json
+{ "command": "npm run dev", "background": true }
+```
+
+The call immediately returns a job ID and a private log path to the agent. The log combines stdout and stderr in the OS temporary directory (`pi-bash-<16 hex digits>.log`). A launch receipt (`job_id`, `full_output_path`, `exit_code: null` in structured results) does not mean the server is ready. Pi's TUI shows the command, not the launch receipt or the asynchronous `<background-result>` message. Both remain in the session context.
+
+**Background jobs have no default timeout.** To stop a job after a specific number of seconds, pass `timeout` explicitly:
+
+```json
+{ "command": "npm run build", "background": true, "timeout": 600 }
+```
+
+- `/bg` lists the current session's running jobs and log paths.
+- `/bg stop <id>` stops the process tree without sending a completion message or waking the agent. Use this for an intentional stop.
+- All other exits, including external signals and timeouts, send the output tail and log path to the agent and trigger a follow-up turn. No exit code is treated as a user stop.
+- Quitting, reloading, or switching sessions stops remaining jobs without waking the agent. Logs stay in the temporary directory.
+
+## Adjusting the foreground timeout in the TUI
 
 Run `/timeout` in Pi:
 
-- `/timeout` — Open the interactive TUI selector to choose a preset (`30s`, `60s`, `120s`, `180s [default]`, `300s`, `600s`), enter a custom value (`Custom...`), disable the default timeout (`Disable`), or reset to `180s`.
+- `/timeout` — Open the interactive TUI selector to choose a preset (`30s`, `60s`, `120s [default]`, `180s`, `300s`, `600s`), enter a custom value (`Custom...`), disable the default timeout (`Disable`), or reset to `120s`.
 - `/timeout <value>` — Set directly without opening the dialog:
   - `/timeout 120` or `/timeout 120s`
   - `/timeout 5m`
   - `/timeout reset` (or `/timeout default`)
-  - `/timeout off` (or `/timeout none`)
+  - `/timeout off` (or `/timeout none`) — Restore the installed Pi version's native `timeout` field and timeout behavior. The background option and its description remain available.
 
 Updating the timeout immediately refreshes the active `bash` tool schema and persists your choice to `~/.pi/agent/pi-timeout.json` (or `$PI_TIMEOUT_SETTINGS` if set).
 
@@ -49,7 +75,7 @@ Updating the timeout immediately refreshes the active `bash` tool schema and per
 ```json
 {
   "version": 1,
-  "defaultTimeoutSeconds": 180
+  "defaultTimeoutSeconds": 120
 }
 ```
 
