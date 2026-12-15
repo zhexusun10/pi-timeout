@@ -53,17 +53,19 @@ describe("settings persistence", () => {
     try {
       const file = join(dir, "pi-timeout.json");
 
-      const defaults = { version: 1, defaultTimeoutSeconds: 120 };
+      const defaults = { version: 1, defaultTimeoutSeconds: 120, backgroundEnabled: true } as const;
       assert.deepEqual(readTimeoutSettings(file), defaults);
 
-      assert.equal(writeTimeoutSettings({ version: 1, defaultTimeoutSeconds: 180 }, file), true);
-      assert.deepEqual(readTimeoutSettings(file), { version: 1, defaultTimeoutSeconds: 180 });
+      // Older version 1 configs keep their timeout and get background support by default.
+      writeFileSync(file, JSON.stringify({ version: 1, defaultTimeoutSeconds: 180 }), "utf8");
+      assert.deepEqual(readTimeoutSettings(file), { ...defaults, defaultTimeoutSeconds: 180 });
 
-      assert.equal(writeTimeoutSettings({ version: 1, defaultTimeoutSeconds: null }, file), true);
-      assert.deepEqual(readTimeoutSettings(file), { version: 1, defaultTimeoutSeconds: null });
+      const disabled = { ...defaults, defaultTimeoutSeconds: null, backgroundEnabled: false };
+      assert.equal(writeTimeoutSettings(disabled, file), true);
+      assert.deepEqual(readTimeoutSettings(file), disabled);
 
-      assert.equal(writeTimeoutSettings({ version: 1, defaultTimeoutSeconds: 0 }, file), false);
-      assert.deepEqual(readTimeoutSettings(file), { version: 1, defaultTimeoutSeconds: null });
+      assert.equal(writeTimeoutSettings({ ...defaults, defaultTimeoutSeconds: 0 }, file), false);
+      assert.deepEqual(readTimeoutSettings(file), disabled);
 
       writeFileSync(file, "{not valid json", "utf8");
       assert.deepEqual(readTimeoutSettings(file), defaults);
@@ -73,6 +75,12 @@ describe("settings persistence", () => {
 
       writeFileSync(file, JSON.stringify({ version: 1, defaultTimeoutSeconds: -5 }), "utf8");
       assert.deepEqual(readTimeoutSettings(file), defaults);
+
+      writeFileSync(file, JSON.stringify({ version: 1, backgroundEnabled: false }), "utf8");
+      assert.deepEqual(readTimeoutSettings(file), { ...defaults, backgroundEnabled: false });
+
+      writeFileSync(file, JSON.stringify({ version: 1, defaultTimeoutSeconds: 60, backgroundEnabled: "false" }), "utf8");
+      assert.deepEqual(readTimeoutSettings(file), { ...defaults, defaultTimeoutSeconds: 60 });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

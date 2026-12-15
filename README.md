@@ -1,6 +1,6 @@
 # pi-timeout
 
-A [Pi](https://github.com/earendil-works/pi) extension that adds a configurable foreground timeout (**120s** by default) and opt-in background jobs to the built-in `bash` tool.
+A [Pi](https://github.com/earendil-works/pi) extension that adds a configurable foreground timeout (**120s** by default) and background jobs to the built-in `bash` tool. Background support is enabled by default; use `/bg off` for timeout-only behavior in new sessions.
 
 [![CI](https://github.com/zhexusun10/pi-timeout/actions/workflows/ci.yml/badge.svg)](https://github.com/zhexusun10/pi-timeout/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/pi-simple-timeout)](https://www.npmjs.com/package/pi-simple-timeout)
@@ -20,10 +20,11 @@ GitHub installation also works:
 pi install git:github.com/zhexusun10/pi-timeout
 ```
 
-## What's new in 0.2.0
+## What's new in 0.3.0
 
-- Ask Pi to start a dev server or a long build in the background. The agent can keep working and gets the result when the command exits. Use `/bg` to see running jobs and `/bg stop <id>` to stop one quietly.
-- The foreground default is now **120 seconds** (previously 180). Saved settings are preserved. Run `/timeout reset` to use the new default. Background jobs have no time limit unless you specify one.
+- Want just the foreground timeout? Run `/bg off`, then `/new`. Use `/bg on` to restore background jobs for future sessions. Background jobs are enabled by default.
+- `/bg` shows both the current setting and the default for new sessions. You can also change the default in the `/timeout` menu.
+- Changing the default leaves the current session's `bash` schema untouched. Reloaded and resumed sessions keep their original background setting.
 
 ## Foreground commands
 
@@ -37,6 +38,10 @@ pi install git:github.com/zhexusun10/pi-timeout
 Foreground commands keep Pi's rendering, output truncation and structured results. A timeout stops the command; it never moves a running command to the background. Both modes respect `shellPath` and `shellCommandPrefix`.
 
 ## Background commands
+
+**`/bg off` and `/bg on` apply only to new sessions.** Run `/bg off`, then `/new` to use `bash` without the `background` parameter, background instructions or background output schema. The configured foreground timeout stays in effect. Use `/bg on` to enable background jobs again for new sessions.
+
+Changing this preference leaves the current session's tool declaration and jobs untouched, so it doesn't invalidate the prompt cache. Reloading Pi or resuming an existing session preserves that session's background setting.
 
 Ask Pi to start a dev server in the background. The agent can call `bash` like this, without `nohup` or `&`:
 
@@ -52,21 +57,21 @@ The call immediately returns a job ID and a private log path to the agent. The l
 { "command": "npm run build", "background": true, "timeout": 600 }
 ```
 
-- `/bg` lists the current session's running jobs and log paths.
+- `/bg` shows the current session's background setting, the default for new sessions, and running jobs with their log paths.
 - `/bg stop <id>` stops the process tree without sending a completion message or waking the agent. Use this for an intentional stop.
 - All other exits, including external signals and timeouts, send the output tail and log path to the agent and trigger a follow-up turn. No exit code is treated as a user stop.
 - Quitting, reloading, or switching sessions stops remaining jobs without waking the agent. Logs stay in the temporary directory.
 
-## Adjusting the foreground timeout in the TUI
+## Adjusting Bash settings in the TUI
 
 Run `/timeout` in Pi:
 
-- `/timeout` — Open the interactive TUI selector to choose a preset (`30s`, `60s`, `120s [default]`, `180s`, `300s`, `600s`), enter a custom value (`Custom...`), disable the default timeout (`Disable`), or reset to `120s`.
+- `/timeout` — Open the interactive TUI selector to toggle **Background jobs for new sessions**, choose a timeout preset (`30s`, `60s`, `120s [default]`, `180s`, `300s`, `600s`), enter a custom value (`Custom...`), disable the default timeout (`Disable`), or reset to `120s`.
 - `/timeout <value>` — Set directly without opening the dialog:
   - `/timeout 120` or `/timeout 120s`
   - `/timeout 5m`
   - `/timeout reset` (or `/timeout default`)
-  - `/timeout off` (or `/timeout none`) — Restore the installed Pi version's native `timeout` field and timeout behavior. The background option and its description remain available.
+  - `/timeout off` (or `/timeout none`) — Restore Pi's native `timeout` field and timeout behavior without changing the background setting. In a session started with background jobs off, this also restores Pi's original input and output schemas and description.
 
 Updating the timeout immediately refreshes the active `bash` tool schema and persists your choice to `~/.pi/agent/pi-timeout.json` (or `$PI_TIMEOUT_SETTINGS` if set).
 
@@ -75,9 +80,12 @@ Updating the timeout immediately refreshes the active `bash` tool schema and per
 ```json
 {
   "version": 1,
-  "defaultTimeoutSeconds": 120
+  "defaultTimeoutSeconds": 120,
+  "backgroundEnabled": true
 }
 ```
+
+Existing configuration files without `backgroundEnabled` keep background support enabled. Set it to `false` for timeout-only mode in new sessions.
 
 ## Development
 

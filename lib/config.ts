@@ -11,6 +11,8 @@ export interface TimeoutSettings {
   version: 1;
   /** Positive timeout in seconds, or `null` to disable the default timeout. */
   defaultTimeoutSeconds: number | null;
+  /** Older version 1 settings omit this field and keep background jobs enabled. */
+  backgroundEnabled: boolean;
 }
 
 export type ParseTimeoutResult =
@@ -71,29 +73,33 @@ export function parseTimeoutInput(raw: string): ParseTimeoutResult {
 }
 
 export function readTimeoutSettings(settingsPath = getSettingsPath()): TimeoutSettings {
-  const fallback: TimeoutSettings = { version: 1, defaultTimeoutSeconds: DEFAULT_BASH_TIMEOUT_SECONDS };
+  const fallback: TimeoutSettings = { version: 1, defaultTimeoutSeconds: DEFAULT_BASH_TIMEOUT_SECONDS, backgroundEnabled: true };
   try {
     const parsed: unknown = JSON.parse(readFileSync(settingsPath, "utf8"));
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return fallback;
-    const { version, defaultTimeoutSeconds } = parsed as Record<string, unknown>;
+    const { version, defaultTimeoutSeconds, backgroundEnabled } = parsed as Record<string, unknown>;
     if (version !== 1) return fallback;
-    if (defaultTimeoutSeconds === null || isValidTimeoutSeconds(defaultTimeoutSeconds)) {
-      return { version: 1, defaultTimeoutSeconds };
-    }
-    return fallback;
+    return {
+      version: 1,
+      defaultTimeoutSeconds: defaultTimeoutSeconds === null || isValidTimeoutSeconds(defaultTimeoutSeconds)
+        ? defaultTimeoutSeconds
+        : DEFAULT_BASH_TIMEOUT_SECONDS,
+      backgroundEnabled: backgroundEnabled !== false,
+    };
   } catch {
     return fallback;
   }
 }
 
 export function writeTimeoutSettings(settings: TimeoutSettings, settingsPath = getSettingsPath()): boolean {
-  const value = settings.defaultTimeoutSeconds;
-  if (value !== null && !isValidTimeoutSeconds(value)) return false;
+  const { defaultTimeoutSeconds, backgroundEnabled } = settings;
+  if (defaultTimeoutSeconds !== null && !isValidTimeoutSeconds(defaultTimeoutSeconds)) return false;
+  if (typeof backgroundEnabled !== "boolean") return false;
 
   const tmp = `${settingsPath}.${process.pid}.tmp`;
   try {
     mkdirSync(dirname(settingsPath), { recursive: true });
-    writeFileSync(tmp, `${JSON.stringify({ version: 1, defaultTimeoutSeconds: value }, null, 2)}\n`, "utf8");
+    writeFileSync(tmp, `${JSON.stringify({ version: 1, defaultTimeoutSeconds, backgroundEnabled }, null, 2)}\n`, "utf8");
     renameSync(tmp, settingsPath);
     return true;
   } catch {

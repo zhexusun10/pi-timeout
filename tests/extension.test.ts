@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { fauxAssistantMessage, fauxProvider, getToolStateChanges, toToolDeclaration } from "@earendil-works/pi-ai";
 import {
   createAgentSession,
   createBashToolDefinition,
   DefaultResourceLoader,
   SessionManager,
   SettingsManager,
+  type CreateAgentSessionOptions,
   type ExtensionAPI,
   type ExtensionCommandContext,
   type ExtensionToolContext,
@@ -16,8 +18,8 @@ import {
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import piTimeout from "../extensions/index.ts";
-import { formatTimeoutFieldDescription } from "../lib/bash-timeout.ts";
-import { readTimeoutSettings } from "../lib/config.ts";
+import { createDefaultTimeoutBashToolDefinition, formatTimeoutFieldDescription } from "../lib/bash-timeout.ts";
+import { readTimeoutSettings, writeTimeoutSettings } from "../lib/config.ts";
 import { TIMEOUT_COMMAND_NAME } from "../lib/timeout-command.ts";
 
 const backgroundDescription =
@@ -111,6 +113,31 @@ function withIsolatedSettings<T>(fn: (settingsPath: string) => Promise<T> | T): 
     });
 }
 
+async function startSession(settingsPath: string, options: CreateAgentSessionOptions = {}) {
+  const cwd = process.cwd();
+  const agentDir = join(settingsPath, "..", "agent");
+  const loader = new DefaultResourceLoader({
+    cwd,
+    agentDir,
+    noExtensions: true,
+    noSkills: true,
+    noPromptTemplates: true,
+    noThemes: true,
+    extensionFactories: [piTimeout],
+  });
+  await loader.reload();
+  const { session } = await createAgentSession({
+    cwd,
+    agentDir,
+    resourceLoader: loader,
+    sessionManager: SessionManager.inMemory(cwd),
+    settingsManager: SettingsManager.inMemory(),
+    ...options,
+  });
+  await session.bindExtensions({ onError: (error) => assert.fail(error.error) });
+  return session;
+}
+
 describe("pi-timeout extension", () => {
   it("registers bash with default 120s schema and updates via TUI selector, custom input, disable, and reset", async () => {
     await withIsolatedSettings(async (settingsPath) => {
@@ -134,7 +161,7 @@ describe("pi-timeout extension", () => {
       });
       await command.handler("", presetRun.ctx);
       assert.equal(getTimeoutDescription(harness.tools), formatTimeoutFieldDescription(60));
-      assert.deepEqual(readTimeoutSettings(settingsPath), { version: 1, defaultTimeoutSeconds: 60 });
+      assert.deepEqual(readTimeoutSettings(settingsPath), { version: 1, defaultTimeoutSeconds: 60, backgroundEnabled: true });
       assert.equal(presetRun.notifications.at(-1)?.type, "info");
 
       // Enter custom timeout via TUI (e.g. 2.5m -> 150s)
@@ -144,7 +171,7 @@ describe("pi-timeout extension", () => {
       });
       await command.handler("", customRun.ctx);
       assert.equal(getTimeoutDescription(harness.tools), formatTimeoutFieldDescription(150));
-      assert.deepEqual(readTimeoutSettings(settingsPath), { version: 1, defaultTimeoutSeconds: 150 });
+      assert.deepEqual(readTimeoutSettings(settingsPath), { version: 1, defaultTimeoutSeconds: 150, backgroundEnabled: true });
 
       // Cancel TUI dialog leaves setting untouched
       const cancelRun = createCommandContext({ selectResult: undefined });
@@ -160,7 +187,7 @@ describe("pi-timeout extension", () => {
       const nativeTimeout = native.parameters.properties.timeout as { description?: string };
       assert.equal(getTimeoutDescription(harness.tools), nativeTimeout.description);
       assert.equal(harness.tools.get("bash")?.description, `${native.description} ${backgroundDescription}`);
-      assert.deepEqual(readTimeoutSettings(settingsPath), { version: 1, defaultTimeoutSeconds: null });
+      assert.deepEqual(readTimeoutSettings(settingsPath), { version: 1, defaultTimeoutSeconds: null, backgroundEnabled: true });
 
       // Reset via TUI
       const resetRun = createCommandContext({
@@ -168,7 +195,7 @@ describe("pi-timeout extension", () => {
       });
       await command.handler("", resetRun.ctx);
       assert.equal(getTimeoutDescription(harness.tools), formatTimeoutFieldDescription(120));
-      assert.deepEqual(readTimeoutSettings(settingsPath), { version: 1, defaultTimeoutSeconds: 120 });
+      assert.deepEqual(readTimeoutSettings(settingsPath), { version: 1, defaultTimeoutSeconds: 120, backgroundEnabled: true });
     });
   });
 
@@ -181,7 +208,7 @@ describe("pi-timeout extension", () => {
       const setRun = createCommandContext({ hasUI: false });
       await command.handler("45", setRun.ctx);
       assert.equal(getTimeoutDescription(harness.tools), formatTimeoutFieldDescription(45));
-      assert.deepEqual(readTimeoutSettings(settingsPath), { version: 1, defaultTimeoutSeconds: 45 });
+      assert.deepEqual(readTimeoutSettings(settingsPath), { version: 1, defaultTimeoutSeconds: 45, backgroundEnabled: true });
 
       const statusRun = createCommandContext({ hasUI: false });
       await command.handler("", statusRun.ctx);
@@ -198,7 +225,62 @@ describe("pi-timeout extension", () => {
     });
   });
 
-  it("keeps jobs across /timeout changes and stops them quietly via /bg or session shutdown", async () => {
+  it("changes only the new-session default via /bg and the /timeout selector", async () => {
+    await withIsolatedSettings(async (settingsPath) => {
+      const first = createFakePi();
+      piTimeout(first.pi);
+      const { ctx, notifications } = createCommandContext({ hasUI: false });
+      const bg = first.commands.get("bg")!;
+      const timeout = first.commands.get("timeout")!;
+      await bg.handler("", ctx);
+      assert.match(notifications.at(-1)!.message, /Background jobs: on/);
+      await timeout.handler("75", ctx);
+      const original = first.tools.get("bash");
+      await bg.handler("off", ctx);
+      assert.match(notifications.at(-1)!.message, /disabled for new sessions/);
+      assert.equal(first.tools.get("bash"), original);
+      assert.equal(getTimeoutDescription(first.tools), formatTimeoutFieldDescription(75));
+      await timeout.handler("reset", ctx);
+      assert.equal(getTimeoutDescription(first.tools), formatTimeoutFieldDescription(120));
+      assert.deepEqual(readTimeoutSettings(settingsPath), { version: 1, defaultTimeoutSeconds: 120, backgroundEnabled: false });
+
+      const second = createFakePi();
+      piTimeout(second.pi);
+      assert.equal(getTimeoutDescription(second.tools), "Timeout in seconds (optional, default 120s)");
+      const foregroundOnly = second.tools.get("bash");
+      const menu = createCommandContext({
+        selectResult: (_title, choices) => choices.find((choice) => choice.startsWith("Background jobs for new sessions:")),
+      });
+      const toggle = second.commands.get("timeout")!;
+      await toggle.handler("", menu.ctx);
+      assert.equal(readTimeoutSettings(settingsPath).backgroundEnabled, true);
+      assert.equal(second.tools.get("bash"), foregroundOnly);
+      await second.commands.get("bg")!.handler("", ctx);
+      assert.match(notifications.at(-1)!.message, /off \(this session\), on \(new sessions\)/);
+      // Changes from another open session must not overwrite the other preference.
+      await timeout.handler("45", ctx);
+      assert.equal(readTimeoutSettings(settingsPath).backgroundEnabled, true);
+      await toggle.handler("", menu.ctx);
+      assert.deepEqual(readTimeoutSettings(settingsPath), { version: 1, defaultTimeoutSeconds: 45, backgroundEnabled: false });
+      assert.equal(second.tools.get("bash"), foregroundOnly);
+    });
+  });
+
+  it("does not apply or announce a background preference that could not be saved", async () => {
+    await withIsolatedSettings(async (settingsPath) => {
+      mkdirSync(settingsPath);
+      const harness = createFakePi();
+      piTimeout(harness.pi);
+      const original = harness.tools.get("bash");
+      const { ctx, notifications } = createCommandContext();
+      await harness.commands.get("bg")!.handler("off", ctx);
+      assert.equal(notifications.at(-1)?.type, "warning");
+      assert.match(notifications.at(-1)!.message, /unchanged/);
+      assert.equal(harness.tools.get("bash"), original);
+    });
+  });
+
+  it("keeps jobs across /timeout and /bg changes and stops them quietly via /bg stop or session shutdown", async () => {
     await withIsolatedSettings(async () => {
       const harness = createFakePi();
       const notices: string[] = [];
@@ -221,9 +303,11 @@ describe("pi-timeout extension", () => {
       };
       try {
         const first = await start("first");
+        await bg.handler("off", ctx);
         await harness.commands.get(TIMEOUT_COMMAND_NAME)!.handler("60", ctx);
         const second = await start("second");
         await bg.handler("", ctx);
+        assert.match(notifications.at(-1)!.message, /on \(this session\), off \(new sessions\)/);
         const list = notifications.at(-1)!.message;
         assert.ok(list.includes(first) && list.includes(second));
         assert.ok(logs.every((path) => list.includes(path)));
@@ -244,27 +328,10 @@ describe("pi-timeout extension", () => {
     });
   });
 
-  it("integrates with AgentSession and updates the active bash schema dynamically", async () => {
+  it("updates foreground timeouts live but keeps the AgentSession declaration stable across /bg off and /reload", async () => {
     await withIsolatedSettings(async (settingsPath) => {
       const cwd = process.cwd();
-      const agentDir = join(settingsPath, "..", "agent");
-      const loader = new DefaultResourceLoader({
-        cwd,
-        agentDir,
-        noExtensions: true,
-        noSkills: true,
-        noPromptTemplates: true,
-        noThemes: true,
-        extensionFactories: [piTimeout],
-      });
-      await loader.reload();
-
-      const { session } = await createAgentSession({
-        cwd,
-        resourceLoader: loader,
-        sessionManager: SessionManager.inMemory(cwd),
-        settingsManager: SettingsManager.inMemory(),
-      });
+      const session = await startSession(settingsPath);
 
       try {
         const initialBash = session.getToolDefinition("bash");
@@ -296,12 +363,19 @@ describe("pi-timeout extension", () => {
         const updatedModelProps = (updatedModelBash?.parameters as { properties?: Record<string, { description?: string }> } | undefined)?.properties;
         assert.equal(updatedModelProps?.timeout?.description, formatTimeoutFieldDescription(75));
         assert.deepEqual(updatedModelProps?.background, initialModelProps?.background);
-        assert.ok(session.extensionRunner.getCommand("bg"));
-
-        await timeoutCmd.handler("off", ctx);
-        const disabled = session.agent.state.tools.find((tool) => tool.name === "bash");
-        assert.equal(disabled?.description, initialModelBash?.description);
-        const fields = (disabled?.parameters as { properties: Record<string, { description?: string }> }).properties;
+        const activeBash = () => session.agent.state.tools.find((tool) => tool.name === "bash")!;
+        const previous = toToolDeclaration(activeBash());
+        const entries = session.sessionManager.getEntries().length;
+        await session.prompt("/bg off");
+        assert.equal(activeBash(), updatedModelBash);
+        assert.equal(session.getToolDefinition("bash"), updatedBash);
+        await session.reload();
+        assert.equal(session.sessionManager.getEntries().length, entries);
+        assert.deepEqual(getToolStateChanges([previous], [activeBash()]), { toolsAdded: [], toolsRemoved: [] });
+        assert.deepEqual(activeBash().outputSchema, initialModelBash?.outputSchema);
+        await session.prompt("/timeout off");
+        assert.equal(activeBash().description, initialModelBash?.description);
+        const fields = (activeBash().parameters as { properties: Record<string, { description?: string }> }).properties;
         assert.deepEqual(fields.timeout, native.parameters.properties.timeout);
         assert.deepEqual(fields.background, initialModelProps?.background);
       } finally {
@@ -310,10 +384,99 @@ describe("pi-timeout extension", () => {
     });
   });
 
+  it("keeps a timeout-only session unchanged after /bg on, even before its first turn", async () => {
+    await withIsolatedSettings(async (settingsPath) => {
+      const native = createBashToolDefinition(process.cwd());
+      assert.ok(writeTimeoutSettings({ version: 1, defaultTimeoutSeconds: 120, backgroundEnabled: false }));
+      const session = await startSession(settingsPath, { sessionStartEvent: { type: "session_start", reason: "new" } });
+      try {
+        const active = () => session.agent.state.tools.find((tool) => tool.name === "bash")!;
+        const before = active();
+        assert.equal(before.description, native.description);
+        assert.deepEqual(before.outputSchema, native.outputSchema);
+        assert.doesNotMatch(JSON.stringify(before.parameters), /background/i);
+        assert.match(JSON.stringify(before.parameters), /default 120s/);
+        await session.prompt("/bg on");
+        assert.equal(active(), before);
+        await session.reload();
+        assert.deepEqual(toToolDeclaration(active()), toToolDeclaration(before));
+        await session.prompt("/timeout off");
+        assert.deepEqual(active().parameters, native.parameters);
+        assert.deepEqual(active().outputSchema, native.outputSchema);
+        assert.equal(readTimeoutSettings().backgroundEnabled, true);
+      } finally {
+        session.dispose();
+      }
+    });
+  });
+
+  it("sends exactly one bash declaration per transcript across toggles, reloads and resumed sessions", async () => {
+    await withIsolatedSettings(async (settingsPath) => {
+      const dir = join(settingsPath, "..", "sessions");
+      const model = fauxProvider({ tokensPerSecond: 100_000 });
+      const seen: boolean[][] = [];
+      const expected = [true, true, true, false, true, false, true];
+      model.setResponses(expected.map(() => ({ messages }) => {
+        const tools = messages.flatMap((m) => m.role === "system" ? m.toolsAdded ?? [] : []);
+        const bash = tools.filter((tool) => tool.name === "bash");
+        seen.push(bash.map((tool) => "background" in (tool.parameters as { properties: object }).properties));
+        return fauxAssistantMessage("ok");
+      }));
+
+      const run = async (file: string | undefined, ...prompts: string[]) => {
+        const sessionManager = file ? SessionManager.open(file, dir) : SessionManager.create(process.cwd(), dir);
+        const session = await startSession(settingsPath, { sessionManager, model: model.getModel() });
+        try {
+          session.modelRuntime.registerNativeProvider(model.provider);
+          for (const prompt of prompts) {
+            if (prompt === "/reload") await session.reload();
+            else await session.prompt(prompt);
+          }
+          return sessionManager.getSessionFile()!;
+        } finally {
+          session.dispose();
+        }
+      };
+
+      const enabled = await run(undefined, "first", "/bg off", "after off", "/reload", "after reload");
+      const disabled = await run(undefined, "new session");
+      await run(enabled, "resume enabled", "/bg on");
+      await run(disabled, "resume disabled");
+      await run(undefined, "enabled again");
+      assert.deepEqual(seen, expected.map((enabled) => [enabled]));
+    });
+  });
+
+  it("resumes pre-switch sessions from their recorded bash declarations without a tool delta", async () => {
+    await withIsolatedSettings(async (settingsPath) => {
+      const cwd = process.cwd();
+      const dir = join(settingsPath, "..", "sessions");
+      for (const backgroundEnabled of [true, false]) {
+        const previous = toToolDeclaration(createDefaultTimeoutBashToolDefinition({
+          cwd, backgroundEnabled, getDefaultTimeoutSeconds: () => 120,
+        }));
+        // Legacy sessions have a model transcript but no extension-specific state.
+        const manager = SessionManager.create(cwd, dir);
+        manager.appendMessage({ role: "system", content: "", toolsAdded: [previous], timestamp: Date.now() });
+        manager.appendMessage({ role: "user", content: "test", timestamp: Date.now() });
+        assert.ok(writeTimeoutSettings({ version: 1, defaultTimeoutSeconds: 120, backgroundEnabled: !backgroundEnabled }));
+        const session = await startSession(settingsPath, {
+          sessionManager: SessionManager.open(manager.getSessionFile()!, dir),
+          sessionStartEvent: { type: "session_start", reason: "resume" },
+        });
+        try {
+          const bash = session.agent.state.tools.find((tool) => tool.name === "bash")!;
+          assert.deepEqual(getToolStateChanges([previous], [bash]), { toolsAdded: [], toolsRemoved: [] });
+        } finally {
+          session.dispose();
+        }
+      }
+    });
+  });
+
   it("does not force-activate bash when disabled via --tools -bash, --tools allowlist, or --no-builtin-tools", async () => {
     await withIsolatedSettings(async (settingsPath) => {
       const cwd = process.cwd();
-      const agentDir = join(settingsPath, "..", "agent");
       const scenarios = [
         { label: "-bash modifier", options: { tools: ["-bash"] } },
         { label: "read,edit allowlist", options: { tools: ["read", "edit"] } },
@@ -321,24 +484,7 @@ describe("pi-timeout extension", () => {
       ];
 
       for (const scenario of scenarios) {
-        const loader = new DefaultResourceLoader({
-          cwd,
-          agentDir,
-          noExtensions: true,
-          noSkills: true,
-          noPromptTemplates: true,
-          noThemes: true,
-          extensionFactories: [piTimeout],
-        });
-        await loader.reload();
-
-        const { session } = await createAgentSession({
-          cwd,
-          resourceLoader: loader,
-          sessionManager: SessionManager.inMemory(cwd),
-          settingsManager: SettingsManager.inMemory(),
-          ...scenario.options,
-        });
+        const session = await startSession(settingsPath, scenario.options);
         try {
           assert.equal(
             session.getActiveToolNames().includes("bash"),
@@ -349,10 +495,13 @@ describe("pi-timeout extension", () => {
           assert.ok(timeoutCmd);
           const { ctx } = createCommandContext({ hasUI: false, cwd });
           await timeoutCmd.handler("60", ctx);
+          const bg = session.extensionRunner.getCommand("bg")!;
+          await bg.handler("off", ctx);
+          await bg.handler("on", ctx);
           assert.equal(
             session.getActiveToolNames().includes("bash"),
             false,
-            `Expected bash to stay inactive after /timeout update for ${scenario.label}`,
+            `Expected bash to stay inactive after /timeout and /bg updates for ${scenario.label}`,
           );
         } finally {
           session.dispose();

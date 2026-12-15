@@ -12,6 +12,8 @@ export const TIMEOUT_COMMAND_NAME = "timeout";
 export interface TimeoutCommandController {
   getTimeoutSeconds: () => number | null;
   setTimeoutSeconds: (timeoutSeconds: number | null) => boolean;
+  getBackgroundDefault: () => boolean;
+  setBackgroundDefault: (enabled: boolean) => boolean;
 }
 
 const COMPLETIONS = [
@@ -24,9 +26,9 @@ const COMPLETIONS = [
   { value: "off", label: "off", description: "Disable default bash timeout" },
 ];
 
-type MenuChoice = { label: string; value: number | null | "custom" };
+type MenuChoice = { label: string; value: number | null | "custom" | "background" };
 
-function buildMenu(current: number | null): MenuChoice[] {
+function buildMenu(current: number | null, backgroundDefault: boolean): MenuChoice[] {
   const isCustom = current !== null && !(TIMEOUT_PRESETS as readonly number[]).includes(current);
   const choices: MenuChoice[] = TIMEOUT_PRESETS.map((s) => {
     const tags = [s === DEFAULT_BASH_TIMEOUT_SECONDS && "default", current === s && "current"].filter(Boolean);
@@ -52,7 +54,19 @@ function buildMenu(current: number | null): MenuChoice[] {
       value: DEFAULT_BASH_TIMEOUT_SECONDS,
     });
   }
+  choices.push({
+    label: `Background jobs for new sessions: ${backgroundDefault ? "on — turn off" : "off — turn on"}`,
+    value: "background",
+  });
   return choices;
+}
+
+export function applyBackground(enabled: boolean, controller: TimeoutCommandController, ctx: ExtensionCommandContext): void {
+  if (!controller.setBackgroundDefault(enabled)) {
+    ctx.ui.notify(`Could not save to ${getSettingsPath()}. Background setting unchanged.`, "warning");
+    return;
+  }
+  ctx.ui.notify(`Background bash jobs ${enabled ? "enabled" : "disabled"} for new sessions. This session is unchanged.`, "info");
 }
 
 function applyTimeout(next: number | null, controller: TimeoutCommandController, ctx: ExtensionCommandContext): void {
@@ -72,7 +86,7 @@ export function registerTimeoutCommand(
   controller: TimeoutCommandController,
 ): void {
   pi.registerCommand(TIMEOUT_COMMAND_NAME, {
-    description: `Configure the foreground bash timeout (default: ${DEFAULT_BASH_TIMEOUT_SECONDS}s)`,
+    description: `Configure the foreground bash timeout (default: ${DEFAULT_BASH_TIMEOUT_SECONDS}s) and background jobs`,
     getArgumentCompletions: (prefix) => {
       const q = prefix.trim().toLowerCase();
       const items = q
@@ -101,13 +115,19 @@ export function registerTimeoutCommand(
         return;
       }
 
-      const menu = buildMenu(current);
+      const backgroundDefault = controller.getBackgroundDefault();
+      const menu = buildMenu(current, backgroundDefault);
       const selected = await ctx.ui.select(
-        `Foreground bash timeout — current: ${formatTimeoutDetailed(current)}`,
+        `Bash settings — foreground timeout: ${formatTimeoutDetailed(current)}`,
         menu.map((m) => m.label),
       );
       const picked = menu.find((m) => m.label === selected);
       if (!picked) return;
+
+      if (picked.value === "background") {
+        applyBackground(!backgroundDefault, controller, ctx);
+        return;
+      }
 
       if (picked.value !== "custom") {
         applyTimeout(picked.value, controller, ctx);

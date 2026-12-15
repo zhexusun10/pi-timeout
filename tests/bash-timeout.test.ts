@@ -26,6 +26,7 @@ describe("bash timeout schema and message formatting", () => {
     const schema = createBashTimeoutSchema(DEFAULT_BASH_TIMEOUT_SECONDS);
     assert.equal((schema.properties.command as { description?: string }).description, "Shell command to execute");
     assert.equal((schema.properties.timeout as { description?: string }).description, defaultDescription);
+    assert.ok("background" in schema.properties);
     assert.equal(
       (schema.properties.background as { description?: string }).description,
       "Run the command in the background and return immediately (useful for dev servers and long-running builds). " +
@@ -43,6 +44,7 @@ describe("bash timeout schema and message formatting", () => {
     assert.deepEqual(enabled.properties.timeout, { ...timeout, description: formatTimeoutFieldDescription(120) });
     const disabled = createBashTimeoutSchema(null, parameters);
     assert.equal(disabled.properties.timeout, timeout);
+    assert.ok("background" in disabled.properties && "background" in enabled.properties);
     assert.deepEqual(disabled.properties.background, enabled.properties.background);
     assert.equal(timeout.description, "Timeout in seconds (optional)");
     assert.deepEqual(disabled.required, ["command"]);
@@ -138,6 +140,44 @@ describe("bash tool execution with default timeout", () => {
     );
 
     assert.deepEqual(seenTimeouts, [15, 120]);
+  });
+
+  it("keeps only the timeout override in a foreground-only session and rejects background calls", async () => {
+    const timeouts: Array<number | undefined> = [];
+    const options = {
+      cwd: dummyCtx.cwd,
+      getDefaultTimeoutSeconds: () => 45,
+      backgroundEnabled: false,
+      baseOptions: {
+        exposeSessionEnvironment: false,
+        operations: {
+          exec: async (_command, _cwd, { timeout }) => {
+            timeouts.push(timeout);
+            throw new Error(`timeout:${timeout}`);
+          },
+        } satisfies BashOperations,
+      },
+    };
+    const tool = createDefaultTimeoutBashToolDefinition(options);
+    const native = createBashToolDefinition(dummyCtx.cwd, options.baseOptions);
+    assert.equal(tool.description, native.description);
+    assert.deepEqual(tool.outputSchema, native.outputSchema);
+    assert.deepEqual(tool.promptGuidelines, native.promptGuidelines);
+    assert.deepEqual(Object.keys(tool.parameters.properties), ["command", "timeout"]);
+    assert.doesNotMatch(JSON.stringify(tool.parameters), /background/i);
+    await assert.rejects(
+      tool.execute("disabled", { command: "dev", background: true }, undefined, undefined, dummyCtx),
+      /background bash jobs are disabled/i,
+    );
+    await assert.rejects(
+      tool.execute("default", { command: "build" }, undefined, undefined, dummyCtx),
+      /Default timeout: Command timed out after 45 seconds/,
+    );
+    await assert.rejects(
+      tool.execute("explicit", { command: "build", timeout: 15 }, undefined, undefined, dummyCtx),
+      (err: unknown) => err instanceof Error && err.message === "Command timed out after 15 seconds",
+    );
+    assert.deepEqual(timeouts, [45, 15]);
   });
 
   it("passes undefined timeout when default timeout is disabled", async () => {
