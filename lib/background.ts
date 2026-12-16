@@ -248,7 +248,6 @@ export class BackgroundJobs {
       `Started background bash job ${id}${input.timeout === undefined ? "" : ` (timeout ${input.timeout}s)`}.`,
       `Full output: ${fullOutputPath}`,
       "Do not poll, sleep, repeatedly read the log, or start another copy while waiting. " +
-        "For a server, verify readiness before claiming it is ready. " +
         "Continue independent work or end your turn. You will be resumed automatically with the output when the command exits.",
     ].join("\n");
     return {

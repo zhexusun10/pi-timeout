@@ -94,7 +94,9 @@ describe("background bash", { timeout: 12000 }, () => {
     const text = result.content[0]?.type === "text" ? result.content[0].text : "";
     assert.ok(text.includes(id) && text.includes(path));
     assert.match(text, /do not poll/i);
+    assert.match(text, /Continue independent work or end your turn\./);
     assert.match(text, /resumed automatically with the output/i);
+    assert.doesNotMatch(text, /verify readiness/i);
     assert.doesNotMatch(text, /restart/i);
     assert.doesNotMatch(text, /<background-result/);
     const render = tool.renderResult!;
