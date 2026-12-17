@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { EventEmitter, getEventListeners, once } from "node:events";
-import { readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { describe, it, type TestContext } from "node:test";
 import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
@@ -515,6 +515,42 @@ describe("background bash", { timeout: 12000 }, () => {
     });
   }
 
+  for (const size of [51199, 51200, 51201]) {
+    it(`creates only one log for a UTF-8 character split at byte ${size}`, async (t) => {
+      const dir = await mkdtemp(join(tmpdir(), "pi-timeout-split-"));
+      const key = process.platform === "win32" ? "TEMP" : "TMPDIR";
+      const original = process.env[key];
+      process.env[key] = dir;
+      t.after(async () => {
+        if (original === undefined) delete process.env[key];
+        else process.env[key] = original;
+        await rm(dir, { recursive: true, force: true });
+      });
+      const events = new EventEmitter();
+      const ready = once(events, "ready");
+      const finish = once(events, "finish");
+      const output = Buffer.from("x".repeat(size - 1) + "🌍done");
+      const { jobs, tool, ctx, completion } = setup(t, {
+        operations: { async exec(_cmd, _cwd, { onData }) {
+          onData(output.subarray(0, size));
+          events.emit("ready");
+          await finish;
+          onData(output.subarray(size));
+          return { exitCode: 0 };
+        } },
+      });
+      const running = tool.execute("split", { command: "build" }, undefined, undefined, ctx);
+      await ready;
+      jobs.onInput(() => true);
+      const receipt = await running;
+      events.emit("finish");
+      assert.ok(receipt.details?.jobId && receipt.details.fullOutputPath);
+      await completion;
+      assert.deepEqual(await readFile(receipt.details.fullOutputPath), output);
+      assert.deepEqual(await readdir(dir), [basename(receipt.details.fullOutputPath)]);
+    });
+  }
+
   it("keeps the original default deadline and reports a promoted timeout only once", async (t) => {
     const { tool, ctx, jobs, entered, finish, completion, messages } = heldJob(t);
     const running = tool.execute("fg", { command: "build" }, undefined, undefined, ctx);
@@ -581,6 +617,27 @@ describe("background bash", { timeout: 12000 }, () => {
     assert.deepEqual(await Promise.all(stopping), [true, true]);
     assert.equal(messages.length, 0);
   });
+
+  for (const action of ["withdrawn", "blocked"] as const) {
+    it(`discards an early steer when the input is ${action} before Bash runs`, async (t) => {
+      const { jobs, tool, ctx, entered, finish, messages } = heldJob(t);
+      jobs.beginCall("before");
+      let queued = true;
+      jobs.onInput(() => queued);
+      await nextTurn();
+      if (action === "withdrawn") queued = false;
+      else {
+        jobs.endCall("before");
+        jobs.beginCall("before"); // Even reusing the id must not inherit the old steer.
+      }
+      const running = tool.execute("before", { command: "build" }, undefined, undefined, ctx);
+      await entered;
+      await nextTurn();
+      finish();
+      await assert.rejects(running, /Default timeout/);
+      assert.equal(messages.length, 0);
+    });
+  }
 
   it("waits for foreground cleanup when shutdown races a steer", async (t) => {
     const { tool, ctx, jobs, entered, finish, messages } = heldJob(t);

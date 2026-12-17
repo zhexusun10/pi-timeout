@@ -35,9 +35,11 @@ The agent still calls `bash`. Background support is enabled by default, but comm
 
 ## Steering a running command
 
-Since v0.5.0, with background jobs enabled, a **steering** message from the TUI or RPC moves running foreground Bash commands to the background without the 500 ms startup wait. The same processes keep running with their original deadlines and output. For example, if you steer 30 seconds into a 120-second test, the command has 90 seconds left.
+With background jobs enabled and no pending messages, a **steering** message from the TUI or RPC moves running foreground Bash commands to the background without the 500 ms startup wait. The same processes keep running with their original deadlines and output. For example, if you steer 30 seconds into a 120-second test, the command has 90 seconds left.
 
 Pi delivers the job receipt and your message as separate entries in the next model request, after the current tool batch finishes. Other tools can still delay that request. The receipt explains why the command moved without repeating your message. Completion is reported once, just like an explicit background job. Follow-ups and extension notifications don't trigger a handoff.
+
+**If a message is already queued**, the extension leaves the command in the foreground. Pi 1.10 reports whether any message is pending, not whether a particular steer was accepted. An older follow-up could otherwise cause a handoff before the new message passes through other extensions.
 
 ## Why these defaults?
 

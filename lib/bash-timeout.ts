@@ -156,14 +156,23 @@ export function createDefaultTimeoutBashToolDefinition(
         const ops = config.operations ?? createLocalBashOperations({ shellPath: config.shellPath });
         return createBase(cwd, {
           ...config,
-          operations: { exec: (cmd, dir, run) => ops.exec(cmd, dir, { ...run, onData: wrap(run.onData) }) },
+          operations: {
+            async exec(cmd, dir, run) {
+              const { onData, finish } = wrap(run.onData);
+              try {
+                return await ops.exec(cmd, dir, { ...run, onData });
+              } finally {
+                finish?.();
+              }
+            },
+          },
         });
       };
       if ("background" in params && params.background === true) {
         if (!jobs) throw new Error("Background bash jobs are disabled for this session.");
         const { command, timeout } = params;
-        return jobs.start(params, signal, (jobSignal, onData) =>
-          withOutput(() => onData).execute(toolCallId, { command, timeout }, jobSignal, undefined, ctx));
+        return jobs.start({ command, timeout, toolCallId }, signal, (jobSignal, onData) =>
+          withOutput(() => ({ onData })).execute(toolCallId, { command, timeout }, jobSignal, undefined, ctx));
       }
 
       const configuredDefault = options.getDefaultTimeoutSeconds();
@@ -172,7 +181,7 @@ export function createDefaultTimeoutBashToolDefinition(
       try {
         return await runForeground((update) => {
           if (!jobs) return tool.execute(toolCallId, input, signal, update, ctx);
-          return jobs.runUntilSteered({ ...input, useDefault }, signal, (jobSignal, wrap, notify) =>
+          return jobs.runUntilSteered({ ...input, toolCallId, useDefault }, signal, (jobSignal, wrap, notify) =>
             withOutput(wrap).execute(toolCallId, input, jobSignal, notify, ctx), update);
         }, onUpdate);
       } catch (err) {

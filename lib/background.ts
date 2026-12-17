@@ -32,13 +32,56 @@ type Result = AgentToolResult<BashToolDetails | undefined>;
 type Data = (data: Buffer) => void;
 type Update = (result: Result) => void;
 type Run = (signal: AbortSignal, onData: Data) => Promise<Result>;
-export type WrapOutput = (next: Data) => Data;
-type Input = { command: string; timeout?: number };
+export type WrapOutput = (next: Data) => { onData: Data; finish?: () => void };
+type Input = { command: string; timeout?: number; toolCallId?: string };
+
+interface ForegroundCall {
+  steer: ReturnType<typeof gate>;
+  queued?: () => boolean;
+  controller?: AbortController;
+  done?: Promise<unknown>;
+}
 
 function gate() {
   let resolve!: () => void;
   const promise = new Promise<void>((wake) => { resolve = wake; });
   return { promise, resolve };
+}
+
+function stillQueued(check: () => boolean): boolean | undefined {
+  try {
+    return check();
+  } catch {
+    // The SDK can dispose the input context without a session_shutdown event.
+    return undefined;
+  }
+}
+
+// Don't leave a partial character in Pi's decoder when switching to the job log.
+// Its final U+FFFD could cross the byte limit and create a second, unreported log.
+// Keep at most three raw bytes and pass them through unchanged, even on failure.
+function alignUtf8(write: Data) {
+  let pending: Buffer | undefined;
+  return {
+    onData(this: unknown, data: Buffer) {
+      const chunk = pending ? Buffer.concat([pending, data]) : data;
+      let end = chunk.length;
+      for (let i = end - 1; i >= Math.max(0, end - 3); i--) {
+        const byte = chunk[i]!;
+        if ((byte & 0xc0) === 0x80) continue;
+        if (byte >= 0xc2 && byte <= 0xf4) {
+          const width = byte < 0xe0 ? 2 : byte < 0xf0 ? 3 : 4;
+          if (end - i < width) end = i;
+        }
+        break;
+      }
+      pending = end < chunk.length ? Buffer.from(chunk.subarray(end)) : undefined;
+      if (end) write.call(this, pending ? chunk.subarray(0, end) : chunk);
+    },
+    finish() {
+      if (pending) write(pending);
+    },
+  };
 }
 
 function commandLabel(command: string) {
@@ -168,7 +211,7 @@ async function runToLog(file: FileHandle, controller: AbortController, run: Run)
 /** One registry per extension session, shared across /timeout tool re-registrations. */
 export class BackgroundJobs {
   private readonly jobs = new Map<string, Job>();
-  private readonly foreground = new Map<() => void, { controller: AbortController; done: Promise<unknown> }>();
+  private readonly foreground = new Map<string | symbol, ForegroundCall>();
   private pendingSteer?: (lastCheck?: boolean) => void;
   private readonly stopping = new Set<Promise<JobResult>>();
   private readonly pi?: Pick<ExtensionAPI, "sendMessage">;
@@ -178,25 +221,46 @@ export class BackgroundJobs {
     this.pi = pi;
   }
 
+  // Pi announces the call before validation and permission hooks. Reserve its
+  // identity now without starting a process or bypassing those hooks.
+  beginCall(id: string): void {
+    if (!this.closed) this.foreground.set(id, { steer: gate() });
+  }
+
+  endCall(id: string): void {
+    this.foreground.delete(id); // Also runs for blocked calls that never reached execute.
+  }
+
+  private attach(id: string | symbol, controller: AbortController, done: Promise<unknown>) {
+    const call = this.foreground.get(id) ?? { steer: gate() };
+    call.controller = controller;
+    call.done = done;
+    this.foreground.set(id, call);
+    // A steer can be withdrawn while the tool waits for permission.
+    if (call.queued && stillQueued(call.queued)) call.steer.resolve();
+    call.queued = undefined;
+    return call.steer;
+  }
+
   /** Called before Pi queues input. Only a user steer supplies a queue check. */
   onInput(queued?: () => boolean): void {
     // Finish checking the previous steer before a follow-up or extension message can satisfy it.
     this.pendingSteer?.(true);
     if (!queued || this.closed || !this.foreground.size) return;
-    const waiting = [...this.foreground.keys()];
+    const waiting = [...this.foreground];
     let retryMs = 4;
     const check = (lastCheck = false) => {
       if (this.pendingSteer !== check) return;
       this.pendingSteer = undefined;
-      const active = waiting.filter((wake) => this.foreground.get(wake)?.controller.signal.aborted === false);
+      const active = waiting.filter(([id, call]) => this.foreground.get(id) === call && !call.controller?.signal.aborted);
       if (!active.length) return;
-      try {
-        if (queued()) {
-          for (const wake of active) wake();
-          return;
+      const accepted = stillQueued(queued);
+      if (accepted === undefined) return;
+      if (accepted) {
+        for (const [, call] of active) {
+          if (call.controller) call.steer.resolve();
+          else call.queued = queued;
         }
-      } catch {
-        // The SDK can dispose the input context without a session_shutdown event.
         return;
       }
       // Pi has no post-enqueue extension event. Later async input hooks can outlast
@@ -227,23 +291,21 @@ export class BackgroundJobs {
     let nativePath: string | undefined;
     let write: Data | undefined;
     let detached = false;
-    const wrap = (next: Data): Data => function (this: unknown, data) {
+    const wrap: WrapOutput = (next) => alignUtf8(function (this: unknown, data) {
       if (write) return write.call(this, data);
       if (!nativePath && data.length) {
         bytes += data.length;
         if (bytes <= DEFAULT_MAX_BYTES) prefix.push(data);
       }
       next(data);
-    };
+    });
     // Pi may already be writing a log before the next preview announces its path.
-    // Check its native line and decoded byte limits only at handoff. Keep a split
-    // UTF-8 sequence pending, just as Pi's streaming decoder does.
     const hasNativeLog = () => nativePath !== undefined || bytes > DEFAULT_MAX_BYTES ||
-      truncateTail(new TextDecoder().decode(Buffer.concat(prefix), { stream: true })).truncated;
-    const steer = gate();
+      truncateTail(new TextDecoder().decode(Buffer.concat(prefix))).truncated;
+    const callId = input.toolCallId ?? Symbol();
     const nativeLog = gate();
     const released = gate();
-    this.foreground.set(steer.resolve, { controller, done: released.promise });
+    const steer = this.attach(callId, controller, released.promise);
     try {
       let settled = false;
       const running = run(controller.signal, wrap, (update) => {
@@ -302,7 +364,7 @@ export class BackgroundJobs {
       this.jobs.set(id, job);
       return this.receipt(job, input.timeout, started, true);
     } finally {
-      this.foreground.delete(steer.resolve);
+      this.foreground.delete(callId);
       listener?.[Symbol.dispose]();
       released.resolve();
     }
@@ -327,8 +389,7 @@ export class BackgroundJobs {
 
     const controller = new AbortController();
     const started = performance.now();
-    const startup = gate();
-    const timer = setTimeout(startup.resolve, STARTUP_WINDOW_MS);
+    const callId = input.toolCallId ?? Symbol();
     const cancel = () => {
       controller.abort();
       startup.resolve();
@@ -357,9 +418,10 @@ export class BackgroundJobs {
     // Commit to one delivery path without another await. Cancellation wins until
     // the turn listener is removed, even if the timer fired in the same turn.
     // A user steer can also end the brief startup wait of an explicitly backgrounded job.
-    this.foreground.set(startup.resolve, { controller, done });
+    const startup = this.attach(callId, controller, done);
+    const timer = setTimeout(startup.resolve, STARTUP_WINDOW_MS);
     const inline = await Promise.race([done, startup.promise]);
-    this.foreground.delete(startup.resolve);
+    this.foreground.delete(callId);
     clearTimeout(timer);
     listener?.[Symbol.dispose]();
     if (cancelledByCaller) {
@@ -453,7 +515,8 @@ export class BackgroundJobs {
     this.closed = true;
     this.pendingSteer = undefined;
     const waiting = [...this.foreground.values()];
-    for (const { controller } of waiting) controller.abort();
+    this.foreground.clear();
+    for (const { controller } of waiting) controller?.abort();
     // /bg stop removes a job from the visible list before cleanup finishes.
     await Promise.all([
       ...waiting.map(({ done }) => done),

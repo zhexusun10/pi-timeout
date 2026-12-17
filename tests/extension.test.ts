@@ -421,10 +421,11 @@ describe("pi-timeout extension", () => {
       piTimeout(harness.pi);
       const input = harness.handlers.get("input")![0]!;
       let checks = 0;
+      let queued = false;
       const ctx = {
         cwd: process.cwd(),
         sessionManager: { getSessionId: () => "test", getSessionFile: () => undefined },
-        hasPendingMessages: () => { checks++; return true; },
+        hasPendingMessages: () => { checks++; return queued; },
       } as unknown as ExtensionToolContext;
       const pending = harness.tools.get("bash")!.execute("fg", { command: "sleep 10", timeout: 5 }, undefined, undefined, ctx);
       for (const event of [
@@ -437,6 +438,7 @@ describe("pi-timeout extension", () => {
       await new Promise<void>((resolve) => setImmediate(resolve));
       assert.equal(checks, 0);
       assert.equal(input({ source: "rpc", streamingBehavior: "steer" }, ctx), undefined);
+      queued = true;
       const result = await pending;
       const { jobId, fullOutputPath } = result.details as { jobId: string; fullOutputPath: string };
       try {
@@ -444,6 +446,96 @@ describe("pi-timeout extension", () => {
       } finally {
         await harness.handlers.get("session_shutdown")![0]!({}, ctx);
         if (fullOutputPath) rmSync(fullOutputPath, { force: true });
+      }
+    });
+  });
+
+  for (const handled of [true, false]) {
+    it(`does not use an existing follow-up as proof of a ${handled ? "consumed" : "delayed"} steer`, async () => {
+      await withIsolatedSettings(async (settingsPath) => {
+        const model = fauxProvider({ tokensPerSecond: 100_000 });
+        const events = new EventEmitter();
+        const ready = once(events, "ready");
+        const release = `${settingsPath}.release`;
+        const session = await startSession(settingsPath, { model: model.getModel() }, [(pi) => {
+          pi.on("input", async (event) => {
+            if (event.streamingBehavior !== "steer") return;
+            if (handled) return { action: "handled" };
+            await new Promise((resolve) => setTimeout(resolve, 50));
+          });
+        }]);
+        let path: string | undefined;
+        const unsubscribe = session.subscribe((event) => {
+          if (event.type === "tool_execution_update" && JSON.stringify(event.partialResult).includes("READY")) {
+            events.emit("ready");
+          }
+          if (event.type === "tool_execution_end") path = event.result.details?.fullOutputPath;
+        });
+        try {
+          session.modelRuntime.registerNativeProvider(model.provider);
+          const command = `echo READY; while [ ! -d '${release.replaceAll("'", "'\\''")}' ]; do sleep 0.02; done; echo FINISHED`;
+          const requests: string[] = [];
+          model.setResponses([
+            fauxAssistantMessage(fauxToolCall("bash", { command, timeout: 5 }), { stopReason: "toolUse" }),
+            ...Array.from({ length: 3 }, () => ({ messages }: { messages: unknown[] }) => {
+              requests.push(JSON.stringify(messages.slice(-3)));
+              return fauxAssistantMessage("done");
+            }),
+          ]);
+          const active = session.prompt("Start the build");
+          await Promise.race([ready, active]);
+          await session.followUp("later-input");
+          const disposition = await session.steer("rpc-input", undefined, { source: "rpc" });
+          assert.equal(disposition, handled ? "handled" : "queued");
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          mkdirSync(release);
+          await active;
+          assert.equal(requests.length, 2);
+          assert.doesNotMatch(requests[0]!, /Started background bash job|later-input/);
+          assert.match(requests[0]!, /READY\\nFINISHED/);
+          assert.equal(requests[0]!.includes("rpc-input"), !handled);
+          assert.match(requests[1]!, /later-input/);
+          assert.deepEqual(session.getSteeringMessages(), []);
+        } finally {
+          unsubscribe();
+          await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+          session.dispose();
+          if (path) rmSync(path, { force: true });
+        }
+      });
+    });
+  }
+
+  it("honors steering at tool_execution_start, before Bash enters execute", async () => {
+    await withIsolatedSettings(async (settingsPath) => {
+      const model = fauxProvider({ tokensPerSecond: 100_000 });
+      const session = await startSession(settingsPath, { model: model.getModel() }, [(pi) => {
+        pi.on("tool_call", async () => { await new Promise<void>((resolve) => setImmediate(resolve)); });
+      }]);
+      let path: string | undefined;
+      let steer: Promise<unknown> | undefined;
+      const unsubscribe = session.subscribe((event) => {
+        if (event.type === "tool_execution_start") steer = session.steer("start-steer", undefined, { source: "rpc" });
+        if (event.type === "tool_execution_end") path = event.result.details?.fullOutputPath;
+      });
+      try {
+        session.modelRuntime.registerNativeProvider(model.provider);
+        let next = "";
+        model.setResponses([
+          fauxAssistantMessage(fauxToolCall("bash", { command: "sleep 1" }), { stopReason: "toolUse" }),
+          ({ messages }) => {
+            next = JSON.stringify(messages.slice(-2));
+            return fauxAssistantMessage("done");
+          },
+        ]);
+        await session.prompt("Begin");
+        assert.equal(await steer, "queued");
+        assert.match(next, /Started background bash job.*start-steer/);
+      } finally {
+        unsubscribe();
+        await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+        session.dispose();
+        if (path) rmSync(path, { force: true });
       }
     });
   });
