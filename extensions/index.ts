@@ -65,6 +65,10 @@ export default function piTimeout(pi: ExtensionAPI): void {
     if (recorded === undefined) pi.appendEntry(BACKGROUND_ENTRY, backgroundEnabled);
   });
 
+  pi.on("input", (event, ctx) => {
+    const userSteer = event.streamingBehavior === "steer" && (event.source === "interactive" || event.source === "rpc");
+    backgroundJobs.onInput(userSteer ? () => ctx.hasPendingMessages() : undefined);
+  });
   pi.on("session_shutdown", () => backgroundJobs.shutdown());
 
   registerTimeoutCommand(pi, controller);

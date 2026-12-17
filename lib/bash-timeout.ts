@@ -12,7 +12,7 @@ import {
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { Type, type TObject } from "typebox";
-import { BackgroundJobs, backgroundOutputSchema } from "./background.ts";
+import { BackgroundJobs, backgroundOutputSchema, type WrapOutput } from "./background.ts";
 import { BASH_MAX_BYTES, runForeground } from "./bash-output.ts";
 
 const BASH_TIMEOUT_STATUS_PATTERN = /(^|\n\n)(Command timed out after [^\n]+)$/;
@@ -151,26 +151,30 @@ export function createDefaultTimeoutBashToolDefinition(
       const cwd = ctx?.cwd || options.cwd;
       if (cwd !== base.cwd) base = resolveBase(cwd);
       const { tool, config } = base;
+      // Only intercept raw output. Pi still owns the prefix, spawn hook, environment, timeout and process tree.
+      const withOutput = (wrap: WrapOutput) => {
+        const ops = config.operations ?? createLocalBashOperations({ shellPath: config.shellPath });
+        return createBase(cwd, {
+          ...config,
+          operations: { exec: (cmd, dir, run) => ops.exec(cmd, dir, { ...run, onData: wrap(run.onData) }) },
+        });
+      };
       if ("background" in params && params.background === true) {
         if (!jobs) throw new Error("Background bash jobs are disabled for this session.");
-        const ops = config.operations ?? createLocalBashOperations({ shellPath: config.shellPath });
-        return jobs.start(params, signal, (jobSignal, onData) => {
-          // Keep Pi's command prefix, spawn hook, session environment, timeout and process-tree cleanup.
-          // Redirect raw chunks to the job log instead of accumulating another copy in the tool.
-          const runner = createBase(cwd, {
-            ...config,
-            operations: { exec: (cmd, dir, run) => ops.exec(cmd, dir, { ...run, onData }) },
-          });
-          const { command, timeout } = params;
-          return runner.execute(toolCallId, { command, timeout }, jobSignal, undefined, ctx);
-        });
+        const { command, timeout } = params;
+        return jobs.start(params, signal, (jobSignal, onData) =>
+          withOutput(() => onData).execute(toolCallId, { command, timeout }, jobSignal, undefined, ctx));
       }
 
       const configuredDefault = options.getDefaultTimeoutSeconds();
       const useDefault = configuredDefault !== null && params.timeout === undefined;
       const input = useDefault ? { ...params, timeout: configuredDefault } : params;
       try {
-        return await runForeground((update) => tool.execute(toolCallId, input, signal, update, ctx), onUpdate);
+        return await runForeground((update) => {
+          if (!jobs) return tool.execute(toolCallId, input, signal, update, ctx);
+          return jobs.runUntilSteered({ ...input, useDefault }, signal, (jobSignal, wrap, notify) =>
+            withOutput(wrap).execute(toolCallId, input, jobSignal, notify, ctx), update);
+        }, onUpdate);
       } catch (err) {
         if (useDefault && err instanceof Error) {
           const rewritten = prefixDefaultTimeoutMessage(err.message);

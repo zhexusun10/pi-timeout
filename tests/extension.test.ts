@@ -15,6 +15,7 @@ import {
   type CreateAgentSessionOptions,
   type ExtensionAPI,
   type ExtensionCommandContext,
+  type ExtensionFactory,
   type ExtensionToolContext,
   type RegisteredCommand,
   type ToolDefinition,
@@ -117,7 +118,7 @@ function withIsolatedSettings<T>(fn: (settingsPath: string) => Promise<T> | T): 
     });
 }
 
-async function startSession(settingsPath: string, options: CreateAgentSessionOptions = {}) {
+async function startSession(settingsPath: string, options: CreateAgentSessionOptions = {}, extra: ExtensionFactory[] = []) {
   const cwd = process.cwd();
   const agentDir = join(settingsPath, "..", "agent");
   const loader = new DefaultResourceLoader({
@@ -127,7 +128,7 @@ async function startSession(settingsPath: string, options: CreateAgentSessionOpt
     noSkills: true,
     noPromptTemplates: true,
     noThemes: true,
-    extensionFactories: [piTimeout],
+    extensionFactories: [piTimeout, ...extra],
   });
   await loader.reload();
   const { session } = await createAgentSession({
@@ -410,6 +411,92 @@ describe("pi-timeout extension", () => {
         assert.equal(readTimeoutSettings().backgroundEnabled, true);
       } finally {
         session.dispose();
+      }
+    });
+  });
+
+  it("only treats interactive and RPC steering as requests to background Bash", async () => {
+    await withIsolatedSettings(async () => {
+      const harness = createFakePi();
+      piTimeout(harness.pi);
+      const input = harness.handlers.get("input")![0]!;
+      let checks = 0;
+      const ctx = {
+        cwd: process.cwd(),
+        sessionManager: { getSessionId: () => "test", getSessionFile: () => undefined },
+        hasPendingMessages: () => { checks++; return true; },
+      } as unknown as ExtensionToolContext;
+      const pending = harness.tools.get("bash")!.execute("fg", { command: "sleep 10", timeout: 5 }, undefined, undefined, ctx);
+      for (const event of [
+        { source: "interactive" },
+        { source: "interactive", streamingBehavior: "followUp" },
+        { source: "extension", streamingBehavior: "steer" },
+      ]) {
+        assert.equal(input(event, ctx), undefined);
+      }
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(checks, 0);
+      assert.equal(input({ source: "rpc", streamingBehavior: "steer" }, ctx), undefined);
+      const result = await pending;
+      const { jobId, fullOutputPath } = result.details as { jobId: string; fullOutputPath: string };
+      try {
+        assert.ok(jobId && fullOutputPath);
+      } finally {
+        await harness.handlers.get("session_shutdown")![0]!({}, ctx);
+        if (fullOutputPath) rmSync(fullOutputPath, { force: true });
+      }
+    });
+  });
+
+  it("sends the Bash receipt and unmodified user steer together in the next model request", async () => {
+    await withIsolatedSettings(async (settingsPath) => {
+      const model = fauxProvider({ tokensPerSecond: 100_000 });
+      const session = await startSession(settingsPath, { model: model.getModel() }, [(pi) => {
+        // Later extensions can finish their input hooks after the first queue check.
+        pi.on("input", async (event) => {
+          if (event.streamingBehavior === "steer") await new Promise<void>((resolve) => setImmediate(resolve));
+        });
+      }]);
+      const events = new EventEmitter();
+      const ready = once(events, "ready");
+      let id: string | undefined;
+      let path: string | undefined;
+      const unsubscribe = session.subscribe((event) => {
+        if (event.type === "tool_execution_update" && JSON.stringify(event.partialResult).includes("READY")) {
+          events.emit("ready");
+        }
+        if (event.type === "tool_execution_end" && event.toolName === "bash") {
+          id = event.result.details?.jobId;
+          path = event.result.details?.fullOutputPath;
+        }
+      });
+      try {
+        session.modelRuntime.registerNativeProvider(model.provider);
+        const steer = "先回答我这个问题：进度如何？";
+        let next: { role: string; content?: unknown }[] = [];
+        model.setResponses([
+          fauxAssistantMessage(fauxToolCall("bash", { command: "echo READY; sleep 10", timeout: 5 }), { stopReason: "toolUse" }),
+          ({ messages }) => {
+            next = [...messages];
+            return fauxAssistantMessage("done");
+          },
+        ]);
+        const active = session.prompt("Start the build");
+        await Promise.race([ready, active]);
+        assert.ok(session.isStreaming);
+        await session.prompt(steer, { streamingBehavior: "steer" });
+        await active;
+        assert.ok(id && path, "the command must still be running");
+        assert.equal(model.state.callCount, 2);
+        assert.deepEqual(next.slice(-2).map((message) => message.role), ["toolResult", "user"]);
+        assert.match(JSON.stringify(next.at(-2)?.content), /new user message/);
+        assert.deepEqual(next.at(-1)?.content, [{ type: "text", text: steer }]);
+        assert.equal(JSON.stringify(next).split(steer).length - 1, 1);
+      } finally {
+        unsubscribe();
+        if (id) await session.prompt(`/bg stop ${id}`);
+        session.dispose();
+        if (path) rmSync(path, { force: true });
       }
     });
   });

@@ -128,6 +128,20 @@ describe("background bash", { timeout: 12000 }, () => {
     assert.equal(await jobs.stop(id), false);
   });
 
+  it("releases an explicit background launch on steer without waiting out the startup window", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { jobs, start, entered, finish, completion, messages } = heldJob(t);
+    const launch = start("build");
+    await entered;
+    jobs.onInput(() => true);
+    const { id, result } = await launch;
+    assert.ok(id);
+    assert.doesNotMatch(JSON.stringify(result.content), /new user message/);
+    finish();
+    await completion;
+    assert.equal(messages.length, 1);
+  });
+
   for (const ms of [499, 500, 501]) {
     it(`delivers exactly once when the operation finishes at ${ms}ms`, async (t) => {
       t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -439,6 +453,161 @@ describe("background bash", { timeout: 12000 }, () => {
     }
     await assert.rejects(start("noop", undefined, AbortSignal.abort()), /Command aborted/);
     assert.equal(calls, 0);
+    assert.equal(messages.length, 0);
+  });
+
+  for (const [label, prefix, spilled] of [
+    ["a short prefix", "x".repeat(10), false],
+    ["a large prefix", "x".repeat(80 * 1024), true],
+    ["a burst of short lines between Pi's throttled updates", "x\n".repeat(2100), true],
+  ] as const) {
+    it(`hands off a foreground command once with ${label}`, async (t) => {
+      const events = new EventEmitter();
+      const ready = once(events, "ready");
+      const finish = once(events, "finish");
+      const turn = new AbortController();
+      const output = Buffer.from(prefix + "\n🌍done\n");
+      const split = Buffer.byteLength(prefix) + 2; // Middle of the four-byte globe.
+      let calls = 0;
+      const { jobs, tool, ctx, messages, completion } = setup(t, {
+        operations: { async exec(_command, _cwd, { onData, signal, timeout }) {
+          calls++;
+          assert.equal(timeout, 20);
+          onData(output.subarray(0, 1));
+          onData(output.subarray(1, split));
+          events.emit("ready");
+          await finish;
+          assert.equal(signal?.aborted, false);
+          onData(output.subarray(split));
+          return { exitCode: 7 };
+        } },
+      });
+      let updates = 0;
+      let nativePath: string | undefined;
+      const running = tool.execute("fg", { command: "build", timeout: 20, background: false }, turn.signal, (update) => {
+        updates++;
+        nativePath = update.details?.fullOutputPath;
+      }, ctx);
+      await ready;
+      assert.equal(jobs.list(), "No running background bash jobs.");
+      jobs.onInput(() => true);
+      jobs.onInput(() => true);
+      const result = await running;
+      const { jobId, fullOutputPath } = result.details ?? {};
+      assert.ok(jobId && fullOutputPath);
+      t.after(() => rm(fullOutputPath, { force: true }));
+      if (spilled) assert.equal(fullOutputPath, nativePath);
+      assert.ok(Check(tool.outputSchema!, result.structuredContent));
+      assert.match(JSON.stringify(result.content), /new user message/);
+      assert.equal(getEventListeners(turn.signal, "abort").length, 0);
+      assert.ok(jobs.list().includes(jobId));
+      assert.equal(messages.length, 0);
+      const prior = updates;
+      turn.abort();
+      events.emit("finish");
+      await completion;
+      assert.equal(calls, 1);
+      assert.equal(updates, prior);
+      assert.deepEqual(await readFile(fullOutputPath), output);
+      assert.equal(messages.length, 1);
+      assert.match(String(messages[0]![0].content), /exit_code="7"[\s\S]*🌍done/);
+      assert.equal(jobs.list(), "No running background bash jobs.");
+    });
+  }
+
+  it("keeps the original default deadline and reports a promoted timeout only once", async (t) => {
+    const { tool, ctx, jobs, entered, finish, completion, messages } = heldJob(t);
+    const running = tool.execute("fg", { command: "build" }, undefined, undefined, ctx);
+    await entered;
+    jobs.onInput(() => true);
+    const result = await running;
+    assert.ok(result.details?.jobId);
+    t.after(() => rm(result.details!.fullOutputPath!, { force: true }));
+    finish();
+    await completion;
+    assert.equal(messages.length, 1);
+    const text = String(messages[0]![0].content);
+    assert.match(text, /Default timeout: Command timed out after 0\.03 seconds/);
+    assert.equal(text.match(/partial output/g)?.length, 1);
+  });
+
+  it("does not promote on a withdrawn steer or after cancellation", async (t) => {
+    const { tool, ctx, jobs, entered, finish, messages } = heldJob(t);
+    const turn = new AbortController();
+    const running = tool.execute("fg", { command: "build" }, turn.signal, undefined, ctx);
+    await entered;
+    jobs.onInput(() => false);
+    await nextTurn();
+    jobs.onInput(() => true);
+    turn.abort();
+    finish();
+    await assert.rejects(running, /Command aborted/);
+    assert.equal(jobs.list(), "No running background bash jobs.");
+    assert.equal(messages.length, 0);
+  });
+
+  it("does not mistake a later follow-up for a steer consumed by another extension", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { tool, ctx, jobs, entered, finish, messages } = heldJob(t);
+    const running = tool.execute("fg", { command: "build" }, undefined, undefined, ctx);
+    await entered;
+    let queued = false;
+    jobs.onInput(() => queued);
+    await nextTurn();
+    jobs.onInput(); // Called before Pi enqueues a follow-up.
+    queued = true;
+    t.mock.timers.tick(1000);
+    await nextTurn();
+    finish();
+    await assert.rejects(running, /Default timeout/);
+    assert.equal(messages.length, 0);
+  });
+
+  it("hands off all concurrent calls blocking a steer but not subsequent commands", async (t) => {
+    const { tool, ctx, jobs, entered, finish, messages } = heldJob(t);
+    const run = (name: string) => tool.execute(name, { command: name }, undefined, undefined, ctx);
+    const active = [run("one"), run("two")];
+    await entered;
+    jobs.onInput(() => true);
+    const later = run("later");
+    const receipts = await Promise.all(active);
+    for (const { details } of receipts) {
+      assert.ok(details?.jobId && details.fullOutputPath);
+      t.after(() => rm(details.fullOutputPath!, { force: true }));
+    }
+    const stopping = receipts.map((result) => jobs.stop(result.details!.jobId!));
+    finish();
+    await assert.rejects(later, /Default timeout/);
+    assert.deepEqual(await Promise.all(stopping), [true, true]);
+    assert.equal(messages.length, 0);
+  });
+
+  it("waits for foreground cleanup when shutdown races a steer", async (t) => {
+    const { tool, ctx, jobs, entered, finish, messages } = heldJob(t);
+    const running = tool.execute("fg", { command: "build" }, undefined, undefined, ctx);
+    await entered;
+    jobs.onInput(() => true);
+    let closed = false;
+    const shutdown = jobs.shutdown().then(() => { closed = true; });
+    await nextTurn();
+    const returnedEarly = closed;
+    finish();
+    await assert.rejects(running, /Command aborted/);
+    await shutdown;
+    assert.equal(returnedEarly, false);
+    assert.equal(messages.length, 0);
+  });
+
+  it("does not consult a disposed input context once a command has finished", async (t) => {
+    const { tool, ctx, jobs, entered, finish, messages } = heldJob(t);
+    const running = tool.execute("fg", { command: "build" }, undefined, undefined, ctx);
+    await entered;
+    let checks = 0;
+    jobs.onInput(() => { checks++; return true; });
+    finish();
+    await assert.rejects(running, /Default timeout/);
+    await nextTurn();
+    assert.equal(checks, 0);
     assert.equal(messages.length, 0);
   });
 
