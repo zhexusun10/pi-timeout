@@ -9,9 +9,7 @@ import { stripVTControlCharacters } from "node:util";
 import {
   type AgentToolResult,
   type BashToolDetails,
-  DEFAULT_MAX_BYTES,
   type ExtensionAPI,
-  truncateTail,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { BASH_MAX_BYTES, bashTail } from "./bash-output.ts";
@@ -28,65 +26,7 @@ export const backgroundOutputSchema = Type.Object({
 
 const STARTUP_WINDOW_MS = 500;
 
-type Result = AgentToolResult<BashToolDetails | undefined>;
-type Data = (data: Buffer) => void;
-type Update = (result: Result) => void;
-type Run = (signal: AbortSignal, onData: Data) => Promise<Result>;
-export type WrapOutput = (next: Data) => { onData: Data; finish?: () => void };
-type Input = { command: string; timeout?: number; toolCallId?: string };
-
-interface ForegroundCall {
-  steer: ReturnType<typeof gate>;
-  queued?: () => boolean;
-  controller?: AbortController;
-  done?: Promise<unknown>;
-}
-
-function gate() {
-  let resolve!: () => void;
-  const promise = new Promise<void>((wake) => { resolve = wake; });
-  return { promise, resolve };
-}
-
-function stillQueued(check: () => boolean): boolean | undefined {
-  try {
-    return check();
-  } catch {
-    // The SDK can dispose the input context without a session_shutdown event.
-    return undefined;
-  }
-}
-
-// Don't leave a partial character in Pi's decoder when switching to the job log.
-// Its final U+FFFD could cross the byte limit and create a second, unreported log.
-// Keep at most three raw bytes and pass them through unchanged, even on failure.
-function alignUtf8(write: Data) {
-  let pending: Buffer | undefined;
-  return {
-    onData(this: unknown, data: Buffer) {
-      const chunk = pending ? Buffer.concat([pending, data]) : data;
-      let end = chunk.length;
-      for (let i = end - 1; i >= Math.max(0, end - 3); i--) {
-        const byte = chunk[i]!;
-        if ((byte & 0xc0) === 0x80) continue;
-        if (byte >= 0xc2 && byte <= 0xf4) {
-          const width = byte < 0xe0 ? 2 : byte < 0xf0 ? 3 : 4;
-          if (end - i < width) end = i;
-        }
-        break;
-      }
-      pending = end < chunk.length ? Buffer.from(chunk.subarray(end)) : undefined;
-      if (end) write.call(this, pending ? chunk.subarray(0, end) : chunk);
-    },
-    finish() {
-      if (pending) write(pending);
-    },
-  };
-}
-
-function commandLabel(command: string) {
-  return JSON.stringify(command.length > 200 ? `${command.slice(0, 200)}…` : command);
-}
+type Run = (signal: AbortSignal, onData: (data: Buffer) => void) => Promise<AgentToolResult<BashToolDetails | undefined>>;
 
 interface Job {
   id: string;
@@ -153,35 +93,6 @@ function completionMessage(id: string, command: string, path: string, result: Jo
   return prefix + TRUNCATED + escaped.slice(offset) + close;
 }
 
-async function outcome(run: () => Promise<Result>) {
-  try {
-    const result = await run();
-    const value = result.structuredContent;
-    const code = value && typeof value === "object" && "exit_code" in value ? value.exit_code : undefined;
-    const exitCode = typeof code === "number" ? code : undefined;
-    const isError = result.isError === true || (exitCode !== undefined && exitCode !== 0);
-    let status = isError ? "failed" : "completed";
-    if (exitCode !== undefined) status += ` (exit code ${exitCode})`;
-    return { exitCode, isError, status };
-  } catch (error) {
-    return { isError: true, status: `failed: ${error instanceof Error ? error.message : String(error)}` };
-  }
-}
-
-async function readNativeLog(path: string, completion: Promise<Result>): Promise<JobResult> {
-  const status = await outcome(() => completion);
-  const log = await open(path, "r");
-  try {
-    return { ...status, ...await readTail(log) };
-  } finally {
-    await log.close();
-  }
-}
-
-function captureError(error: unknown): JobResult {
-  return { status: `Could not capture command output: ${String(error)}`, output: "", truncated: false, isError: true };
-}
-
 async function runToLog(file: FileHandle, controller: AbortController, run: Run): Promise<JobResult> {
   const stream = file.createWriteStream({ autoClose: false });
   let writeError: Error | undefined;
@@ -189,8 +100,11 @@ async function runToLog(file: FileHandle, controller: AbortController, run: Run)
     writeError = error;
     controller.abort();
   });
+  let status: string;
+  let exitCode: number | undefined;
+  let isError = true;
   try {
-    const result = await outcome(() => run(controller.signal, function onData(this: unknown, data) {
+    const result = await run(controller.signal, function onData(this: unknown, data) {
       if (!stream.writable || stream.write(data)) return;
       // Pi attaches onData directly to both child pipes. Pause the pipe that filled the
       // write queue until the file catches up. Custom operations may have no stream.
@@ -198,11 +112,23 @@ async function runToLog(file: FileHandle, controller: AbortController, run: Run)
         this.pause();
         stream.once("drain", () => this.resume());
       }
-    }));
+    });
+    const value = result.structuredContent;
+    const code = value && typeof value === "object" && "exit_code" in value ? value.exit_code : undefined;
+    if (typeof code === "number") exitCode = code;
+    isError = result.isError === true || (exitCode !== undefined && exitCode !== 0);
+    status = isError ? "failed" : "completed";
+    if (exitCode !== undefined) status += ` (exit code ${exitCode})`;
+  } catch (error) {
+    status = `failed: ${error instanceof Error ? error.message : String(error)}`;
+  } finally {
     stream.end();
     await flushed;
+  }
+  try {
     if (writeError) throw writeError;
-    return { ...result, ...await readTail(file) };
+    const { output, truncated } = await readTail(file);
+    return { exitCode, isError, output, truncated, status };
   } finally {
     stream.destroy();
   }
@@ -211,8 +137,6 @@ async function runToLog(file: FileHandle, controller: AbortController, run: Run)
 /** One registry per extension session, shared across /timeout tool re-registrations. */
 export class BackgroundJobs {
   private readonly jobs = new Map<string, Job>();
-  private readonly foreground = new Map<string | symbol, ForegroundCall>();
-  private pendingSteer?: (lastCheck?: boolean) => void;
   private readonly stopping = new Set<Promise<JobResult>>();
   private readonly pi?: Pick<ExtensionAPI, "sendMessage">;
   private closed = false;
@@ -221,157 +145,8 @@ export class BackgroundJobs {
     this.pi = pi;
   }
 
-  // Pi announces the call before validation and permission hooks. Reserve its
-  // identity now without starting a process or bypassing those hooks.
-  beginCall(id: string): void {
-    if (!this.closed) this.foreground.set(id, { steer: gate() });
-  }
-
-  endCall(id: string): void {
-    this.foreground.delete(id); // Also runs for blocked calls that never reached execute.
-  }
-
-  private attach(id: string | symbol, controller: AbortController, done: Promise<unknown>) {
-    const call = this.foreground.get(id) ?? { steer: gate() };
-    call.controller = controller;
-    call.done = done;
-    this.foreground.set(id, call);
-    // A steer can be withdrawn while the tool waits for permission.
-    if (call.queued && stillQueued(call.queued)) call.steer.resolve();
-    call.queued = undefined;
-    return call.steer;
-  }
-
-  /** Called before Pi queues input. Only a user steer supplies a queue check. */
-  onInput(queued?: () => boolean): void {
-    // Finish checking the previous steer before a follow-up or extension message can satisfy it.
-    this.pendingSteer?.(true);
-    if (!queued || this.closed || !this.foreground.size) return;
-    const waiting = [...this.foreground];
-    let retryMs = 4;
-    const check = (lastCheck = false) => {
-      if (this.pendingSteer !== check) return;
-      this.pendingSteer = undefined;
-      const active = waiting.filter(([id, call]) => this.foreground.get(id) === call && !call.controller?.signal.aborted);
-      if (!active.length) return;
-      const accepted = stillQueued(queued);
-      if (accepted === undefined) return;
-      if (accepted) {
-        for (const [, call] of active) {
-          if (call.controller) call.steer.resolve();
-          else call.queued = queued;
-        }
-        return;
-      }
-      // Pi has no post-enqueue extension event. Later async input hooks can outlast
-      // setImmediate. Recheck only for this input and only while its calls still block.
-      if (lastCheck) return;
-      this.pendingSteer = check;
-      setTimeout(check, retryMs).unref();
-      retryMs = Math.min(250, retryMs * 2);
-    };
-    this.pendingSteer = check;
-    setImmediate(check);
-  }
-
-  async runUntilSteered(
-    input: Input & { useDefault: boolean }, signal: AbortSignal | undefined,
-    run: (signal: AbortSignal, wrap: WrapOutput, update: Update) => Promise<Result>,
-    onUpdate: Update,
-  ): Promise<Result> {
-    if (this.closed || signal?.aborted) throw new Error("Command aborted");
-    const started = performance.now();
-    const controller = new AbortController();
-    const cancel = () => controller.abort();
-    const listener = signal && addAbortListener(signal, cancel);
-    // Keep references to the raw prefix only until Pi spills to disk. No extra files for
-    // ordinary foreground calls, and no decoding a character split across the handoff.
-    const prefix: Buffer[] = [];
-    let bytes = 0;
-    let nativePath: string | undefined;
-    let write: Data | undefined;
-    let detached = false;
-    const wrap: WrapOutput = (next) => alignUtf8(function (this: unknown, data) {
-      if (write) return write.call(this, data);
-      if (!nativePath && data.length) {
-        bytes += data.length;
-        if (bytes <= DEFAULT_MAX_BYTES) prefix.push(data);
-      }
-      next(data);
-    });
-    // Pi may already be writing a log before the next preview announces its path.
-    const hasNativeLog = () => nativePath !== undefined || bytes > DEFAULT_MAX_BYTES ||
-      truncateTail(new TextDecoder().decode(Buffer.concat(prefix))).truncated;
-    const callId = input.toolCallId ?? Symbol();
-    const nativeLog = gate();
-    const released = gate();
-    const steer = this.attach(callId, controller, released.promise);
-    try {
-      let settled = false;
-      const running = run(controller.signal, wrap, (update) => {
-        if (detached) return;
-        if (!nativePath && update.details?.fullOutputPath) {
-          nativePath = update.details.fullOutputPath;
-          prefix.length = 0;
-          nativeLog.resolve();
-        }
-        onUpdate(update);
-      }).finally(() => { settled = true; });
-      const result = await Promise.race([running, steer.promise]);
-      if (result) return result;
-
-      const active = () => !settled && !controller.signal.aborted;
-      if (!active()) return await running;
-      const id = randomBytes(8).toString("hex");
-      const path = join(tmpdir(), `pi-bash-${id}.log`);
-      let file: FileHandle | undefined;
-      if (!hasNativeLog()) {
-        try {
-          file = await open(path, "wx+", 0o600);
-        } catch {
-          // Never abandon a live foreground process if a private log can't be created.
-          return await running;
-        }
-        // Exit, abort, or Pi spilling its own log can race the open.
-        if (!active() || hasNativeLog()) {
-          await file.close();
-          await unlink(path);
-          file = undefined;
-        }
-      }
-      // A large burst can precede Pi's throttled update announcing its log.
-      if (active() && !file && !nativePath) await Promise.race([running, nativeLog.promise]);
-      if (!active()) return await running;
-      detached = true;
-      // Pi includes earlier output in timeout exceptions; the log already contains it.
-      const completion = running.catch((error) => {
-        if (error instanceof Error) {
-          const status = /(?:^|\n\n)(Command timed out after [^\n]+)$/.exec(error.message);
-          if (status) throw new Error((input.useDefault ? "Default timeout: " : "") + status[1]);
-        }
-        throw error;
-      });
-      const fullOutputPath = nativePath ?? path;
-      const done = file
-        ? runToLog(file, controller, (_signal, onData) => {
-            for (const chunk of prefix) onData(chunk);
-            prefix.length = 0;
-            write = onData;
-            return completion;
-          }).finally(() => file.close())
-        : readNativeLog(fullOutputPath, completion);
-      const job = { id, command: commandLabel(input.command), fullOutputPath, cancel, done: done.catch(captureError) };
-      this.jobs.set(id, job);
-      return this.receipt(job, input.timeout, started, true);
-    } finally {
-      this.foreground.delete(callId);
-      listener?.[Symbol.dispose]();
-      released.resolve();
-    }
-  }
-
   async start(
-    input: Input, signal: AbortSignal | undefined, run: Run,
+    input: { command: string; timeout?: number }, signal: AbortSignal | undefined, run: Run,
   ): Promise<AgentToolResult<BashToolDetails & { jobId?: string }>> {
     if (input.timeout !== undefined && !isValidTimeoutSeconds(input.timeout)) {
       throw new Error("Invalid timeout: expected a positive number of seconds within Pi's timeout limit");
@@ -389,17 +164,22 @@ export class BackgroundJobs {
 
     const controller = new AbortController();
     const started = performance.now();
-    const callId = input.toolCallId ?? Symbol();
+    let timer: NodeJS.Timeout | undefined;
+    let endWait: () => void;
+    const windowElapsed = new Promise<void>((resolve) => {
+      endWait = resolve;
+      timer = setTimeout(resolve, STARTUP_WINDOW_MS);
+    });
     const cancel = () => {
       controller.abort();
-      startup.resolve();
+      endWait();
     };
     let cancelledByCaller = false;
     const listener = signal && addAbortListener(signal, () => {
       cancelledByCaller = true;
       cancel();
     });
-    const command = commandLabel(input.command);
+    const command = JSON.stringify(input.command.length > 200 ? `${input.command.slice(0, 200)}…` : input.command);
     // Register before invoking custom operations, which can synchronously stop the session.
     const done = Promise.resolve()
       .then(() => {
@@ -411,17 +191,15 @@ export class BackgroundJobs {
         // A cancelled launch never handed the caller a receipt or a log path.
         if (cancelledByCaller) await unlink(fullOutputPath);
       })
-      .catch(captureError);
-    const job = { id, command, fullOutputPath, cancel, done };
-    this.jobs.set(id, job);
+      .catch((error: unknown): JobResult => ({
+        status: `Could not capture command output: ${String(error)}`,
+        output: "", truncated: false, isError: true,
+      }));
+    this.jobs.set(id, { id, command, fullOutputPath, cancel, done });
 
     // Commit to one delivery path without another await. Cancellation wins until
     // the turn listener is removed, even if the timer fired in the same turn.
-    // A user steer can also end the brief startup wait of an explicitly backgrounded job.
-    const startup = this.attach(callId, controller, done);
-    const timer = setTimeout(startup.resolve, STARTUP_WINDOW_MS);
-    const inline = await Promise.race([done, startup.promise]);
-    this.foreground.delete(callId);
+    const inline = await Promise.race([done, windowElapsed]);
     clearTimeout(timer);
     listener?.[Symbol.dispose]();
     if (cancelledByCaller) {
@@ -446,12 +224,6 @@ export class BackgroundJobs {
       };
     }
 
-    return this.receipt(job, input.timeout, started, false);
-  }
-
-  private receipt(job: Job, timeout: number | undefined, started: number, steered: boolean) {
-    const { id, command, fullOutputPath, done } = job;
-    const wallTime = Math.round((performance.now() - started) / 100) / 10;
     // Steer at the next tool-batch boundary instead of waiting for the whole
     // agent loop to stop. triggerTurn also wakes an idle session.
     void done
@@ -473,8 +245,7 @@ export class BackgroundJobs {
       });
 
     const output = [
-      `Started background bash job ${id}${timeout === undefined ? "" : ` (timeout ${timeout}s)`}.`,
-      ...(steered ? ["The command moved to the background because a new user message arrived."] : []),
+      `Started background bash job ${id}${input.timeout === undefined ? "" : ` (timeout ${input.timeout}s)`}.`,
       `Full output: ${fullOutputPath}`,
       "Do not poll, sleep, repeatedly read the log, or start another copy while waiting. " +
         "Continue independent work or end your turn. You will be resumed automatically with the output when the command exits.",
@@ -513,15 +284,7 @@ export class BackgroundJobs {
 
   async shutdown(): Promise<void> {
     this.closed = true;
-    this.pendingSteer = undefined;
-    const waiting = [...this.foreground.values()];
-    this.foreground.clear();
-    for (const { controller } of waiting) controller?.abort();
     // /bg stop removes a job from the visible list before cleanup finishes.
-    await Promise.all([
-      ...waiting.map(({ done }) => done),
-      ...this.stopping,
-      ...Array.from(this.jobs.keys(), (id) => this.stop(id)),
-    ]);
+    await Promise.all([...this.stopping, ...Array.from(this.jobs.keys(), (id) => this.stop(id))]);
   }
 }

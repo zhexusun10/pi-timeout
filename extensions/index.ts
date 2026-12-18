@@ -65,19 +65,6 @@ export default function piTimeout(pi: ExtensionAPI): void {
     if (recorded === undefined) pi.appendEntry(BACKGROUND_ENTRY, backgroundEnabled);
   });
 
-  pi.on("tool_execution_start", ({ toolName, toolCallId }) => {
-    if (backgroundEnabled && toolName === "bash") backgroundJobs.beginCall(toolCallId);
-  });
-  pi.on("tool_execution_end", ({ toolName, toolCallId }) => {
-    if (toolName === "bash") backgroundJobs.endCall(toolCallId);
-  });
-  pi.on("input", (event, ctx) => {
-    const userSteer = event.streamingBehavior === "steer" && (event.source === "interactive" || event.source === "rpc");
-    // Pi exposes one boolean for BOTH queues. Only an empty -> nonempty transition
-    // can tell us this input made it through subsequent handlers.
-    const observe = backgroundEnabled && userSteer && !ctx.hasPendingMessages();
-    backgroundJobs.onInput(observe ? () => ctx.hasPendingMessages() : undefined);
-  });
   pi.on("session_shutdown", () => backgroundJobs.shutdown());
 
   registerTimeoutCommand(pi, controller);
