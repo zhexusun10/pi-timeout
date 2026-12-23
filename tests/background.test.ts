@@ -94,8 +94,7 @@ describe("background bash", { timeout: 12000 }, () => {
     const text = result.content[0]?.type === "text" ? result.content[0].text : "";
     assert.ok(text.includes(id) && text.includes(path));
     assert.doesNotMatch(text, /do not poll|start another copy/i);
-    assert.match(text, /Continue independent work or end your turn\./);
-    assert.match(text, /resumed automatically with the output/i);
+    assert.match(text, /You will be notified automatically with the output when the command finishes\./);
     assert.doesNotMatch(text, /verify readiness/i);
     assert.doesNotMatch(text, /restart/i);
     assert.doesNotMatch(text, /<background-result/);
