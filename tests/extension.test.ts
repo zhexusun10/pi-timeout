@@ -450,7 +450,7 @@ describe("pi-timeout extension", () => {
         assert.match(request, /before&lt;after&gt;&amp;/);
         const notice = manager.getBranch().find((e) => e.type === "custom_message" && e.customType === "bash-background-result");
         assert.ok(notice?.type === "custom_message");
-        assert.equal(notice.content, `<background-result id="${(notice.details as { jobId: string }).jobId}" exit_code="0">\nbefore&lt;after&gt;&amp;\n</background-result>`);
+        assert.equal(notice.content, `<background-result id="${(notice.details as { jobId: string }).jobId}">\nbefore&lt;after&gt;&amp;\n</background-result>`);
       } finally {
         session.dispose();
         if (path) rmSync(path, { force: true });
@@ -711,8 +711,8 @@ describe("pi-timeout extension", () => {
           onData(Buffer.from("background finished"));
           return { content: [], details: undefined, structuredContent: { exit_code: 0 } };
         });
+        assert.ok(receipt.details?.jobId);
         path = receipt.details.fullOutputPath;
-        assert.ok(receipt.details.jobId);
         let nextRequest = "";
         model.setResponses([
           fauxAssistantMessage(fauxToolCall("other_work", {}), { stopReason: "toolUse" }),

@@ -166,15 +166,27 @@ export function createDefaultTimeoutBashToolDefinition(
         const { jobs } = declaration();
         if (!jobs) throw new Error("Background bash jobs are disabled for this session.");
         const ops = config.operations ?? createLocalBashOperations({ shellPath: config.shellPath });
-        return jobs.start({ ...params, toolCallId }, signal, (jobSignal, onData) => {
-          // Keep Pi's command prefix, spawn hook, session environment, timeout and process-tree cleanup.
-          // Redirect raw chunks to the job log instead of accumulating another copy in the tool.
+        return jobs.start({ ...params, toolCallId }, signal, (jobSignal, onData, inlineBytes) => {
+          // Run the command once. If it finishes in memory, let Pi consume
+          // the original bytes and format both its result and any exception.
           const runner = createBase(cwd, {
             ...config,
-            operations: { exec: (cmd, dir, run) => ops.exec(cmd, dir, { ...run, onData }) },
+            operations: {
+              async exec(cmd, dir, run) {
+                try {
+                  return await ops.exec(cmd, dir, { ...run, onData });
+                } finally {
+                  const bytes = inlineBytes();
+                  if (bytes?.length) run.onData(bytes);
+                }
+              },
+            },
           });
           const { command, timeout } = params;
-          return runner.execute(toolCallId, { command, timeout }, jobSignal, undefined, ctx);
+          return runForeground(
+            (update) => runner.execute(toolCallId, { command, timeout }, jobSignal, update, ctx),
+            (update) => { if (update.content.length) onUpdate?.(update); },
+          );
         });
       }
 

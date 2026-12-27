@@ -48,10 +48,15 @@ function exceedsLimit(text: string, details?: BashToolDetails) {
 }
 
 // Match Pi when rebuilding a result from captured output rather than its native text.
+export function bashResultParts(output: string, exitCode: unknown, error?: string) {
+  const text = output || (error === undefined ? "(no output)" : "");
+  const status = error ?? (typeof exitCode === "number" && exitCode !== 0 ? `Command exited with code ${exitCode}` : "");
+  return { text, suffix: text && status ? "\n\n" + status : status };
+}
+
 export function bashResultText(output: string, exitCode: unknown, error?: string) {
-  if (error !== undefined) return output ? `${output}\n\n${error}` : error;
-  const text = output || "(no output)";
-  return typeof exitCode === "number" && exitCode !== 0 ? `${text}\n\nCommand exited with code ${exitCode}` : text;
+  const { text, suffix } = bashResultParts(output, exitCode, error);
+  return text + suffix;
 }
 
 // Match Pi's Bash footer using the range actually retained, not the pre-clipping snapshot.
@@ -96,10 +101,23 @@ async function clippedOutput(output: string, original?: BashToolDetails, nativeT
       fullOutputError = error instanceof Error ? error.message : String(error);
     }
   }
-  const location = fullOutputPath ? `Full output: ${fullOutputPath}` : `Could not save the full output: ${fullOutputError}`;
   const size = partialLineSize(truncation, output, original?.truncation, nativeText);
+  return clippedPreview(truncation, fullOutputPath, size, fullOutputError);
+}
+
+// Foreground Bash and a quick command that already spilled to disk use the same result shape.
+export function clippedPreview(truncation: TruncationResult, fullOutputPath?: string, size?: string, fullOutputError?: string) {
+  const location = fullOutputPath ? `Full output: ${fullOutputPath}` : `Could not save the full output: ${fullOutputError}`;
   const text = truncation.content + previewFooter(truncation, location, size);
   return { text, truncation, fullOutputPath, fullOutputError };
+}
+
+// Pi prefixes a timeout or termination error with its captured output. Replace
+// only that prefix, never an unrelated exception from a custom operation.
+export function bashErrorSuffix(error: unknown, output: string): string | undefined {
+  if (!(error instanceof Error) || !error.message.startsWith(output)) return;
+  const separator = error.message.lastIndexOf("\n\n");
+  if (separator >= output.length) return error.message.slice(separator);
 }
 
 /** Keep Pi's execution, streaming throttle, and exit/timeout handling. */
@@ -120,10 +138,10 @@ export async function runForeground(run: (update: Update) => Promise<Result>, on
   } catch (error) {
     const block = last?.content[0];
     if (!(error instanceof Error) || block?.type !== "text" || !exceedsLimit(block.text, last?.details)) throw error;
-    const separator = error.message.lastIndexOf("\n\n");
-    if (separator < block.text.length || !error.message.startsWith(block.text)) throw error;
+    const suffix = bashErrorSuffix(error, block.text);
+    if (suffix === undefined) throw error;
     const clipped = await clippedOutput(block.text, last?.details, error.message);
-    throw new Error(clipped.text + error.message.slice(separator), { cause: error });
+    throw new Error(clipped.text + suffix, { cause: error });
   }
 
   const value = result.structuredContent;
@@ -131,9 +149,13 @@ export async function runForeground(run: (update: Update) => Promise<Result>, on
   if (!exceedsLimit(value.output, result.details)) return result;
   const output = value.truncated ? result.details?.truncation?.content ?? value.output : value.output;
   const block = result.content[0];
-  const { text, truncation, fullOutputPath, fullOutputError } = await clippedOutput(
-    output, result.details, block?.type === "text" ? block.text : undefined,
-  );
+  return clippedResult(result, await clippedOutput(output, result.details, block?.type === "text" ? block.text : undefined));
+}
+
+export function clippedResult(result: Result, preview: ReturnType<typeof clippedPreview>): Result {
+  const { text, truncation, fullOutputPath, fullOutputError } = preview;
+  const value = result.structuredContent;
+  if (!value || typeof value !== "object" || !("exit_code" in value)) return result;
   return {
     ...result,
     content: [{ type: "text", text: bashResultText(text, value.exit_code) }],

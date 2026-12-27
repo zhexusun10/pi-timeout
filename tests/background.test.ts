@@ -51,8 +51,7 @@ function setup(t: TestContext, options: BashToolOptions = {}, ids?: BackgroundJo
   async function start(command: string, timeout?: number, signal?: AbortSignal) {
     const result = await tool.execute("call", { command, background: true, timeout }, signal, undefined, ctx);
     const { fullOutputPath, jobId } = result.details ?? {};
-    assert.ok(fullOutputPath);
-    logs.push(fullOutputPath);
+    if (fullOutputPath) logs.push(fullOutputPath);
     if (result.structuredContent !== undefined) {
       assert.ok(Check(tool.outputSchema!, result.structuredContent));
     }
@@ -62,7 +61,7 @@ function setup(t: TestContext, options: BashToolOptions = {}, ids?: BackgroundJo
 }
 
 // Hold the operation open independently of the startup timer and real file I/O.
-function heldJob(t: TestContext, output = "partial output", failure?: Error) {
+function heldJob(t: TestContext, output = "partial output", failure?: Error, exitCode = 0) {
   const events = new EventEmitter();
   const entered = once(events, "entered");
   const release = once(events, "release");
@@ -75,7 +74,7 @@ function heldJob(t: TestContext, output = "partial output", failure?: Error) {
         if (signal?.aborted) throw new Error("aborted");
         if (failure) throw failure;
         if (timeout !== undefined) throw new Error(`timeout:${timeout}`);
-        return { exitCode: 0 };
+        return { exitCode };
       },
     },
   });
@@ -89,6 +88,7 @@ async function launchedJob(t: TestContext, output: string, failure?: Error) {
   await fixture.entered;
   t.mock.timers.tick(500);
   const { result, id, path } = await launch;
+  assert.ok(path);
   assert.ok(id);
   const receipt = {
     role: "toolResult" as const, toolName: "bash", toolCallId: "call", timestamp: 1,
@@ -122,7 +122,7 @@ describe("background bash", { timeout: 12000 }, () => {
     const { start, jobs, messages, completion, tool } = setup(t, { commandPrefix: "export FROM_PREFIX=ready" });
     const turn = new AbortController();
     const { result, id, path } = await start('echo "$FROM_PREFIX"; sleep 1; echo done >&2', undefined, turn.signal);
-    assert.ok(id);
+    assert.ok(id && path);
     assert.match(id, /^[1-9]\d{5}$/);
     turn.abort();
     assert.equal(dirname(path), tmpdir());
@@ -158,7 +158,7 @@ describe("background bash", { timeout: 12000 }, () => {
     const [notice, delivery] = messages[0]!;
     assert.equal(notice.customType, "bash-background-result");
     assert.equal(notice.display, false);
-    assert.equal(notice.content, `<background-result id="${id}" exit_code="0">\nready\ndone\n\n</background-result>`);
+    assert.equal(notice.content, `<background-result id="${id}">\nready\ndone\n\n</background-result>`);
     assert.deepEqual(delivery, { triggerTurn: true, deliverAs: "steer" });
     assert.equal(await jobs.stop(id), false);
   });
@@ -230,7 +230,7 @@ describe("background bash", { timeout: 12000 }, () => {
       } },
     }, ids);
     const { result, id } = await start("fast");
-    assert.equal(result.isError, false);
+    assert.equal(result.isError, undefined);
     assert.equal(id, undefined);
     assert.notEqual(ids.reserve(), "382916");
   });
@@ -282,7 +282,7 @@ describe("background bash", { timeout: 12000 }, () => {
       t.mock.timers.tick(1000);
       if (ms < 500) {
         assert.equal(id, undefined);
-        assert.equal(result.isError, false);
+        assert.equal(result.isError, undefined);
         assert.equal((result.structuredContent as { exit_code: number }).exit_code, 0);
         assert.equal(messages.length, 0);
       } else {
@@ -290,7 +290,7 @@ describe("background bash", { timeout: 12000 }, () => {
         assert.equal((result.structuredContent as { exit_code: null }).exit_code, null);
         await completion;
         assert.equal(messages.length, 1);
-        assert.ok(String(messages[0]![0].content).includes(`id="${id}" exit_code="0"`));
+        assert.ok(String(messages[0]![0].content).includes(`id="${id}">`));
       }
       assert.equal(jobs.list(), "No running background bash jobs.");
     });
@@ -314,6 +314,7 @@ describe("background bash", { timeout: 12000 }, () => {
   it("kills a background command only at its explicit deadline and keeps partial output", async (t) => {
     const { start, messages, completion } = setup(t);
     const { path } = await start("echo working; sleep 5; echo too-late", 1);
+    assert.ok(path);
     await completion;
     const [notice, delivery] = messages[0]!;
     assert.equal(notice.display, false);
@@ -336,7 +337,7 @@ describe("background bash", { timeout: 12000 }, () => {
       assert.equal(notice.display, false);
       assert.deepEqual(delivery, { triggerTurn: true, deliverAs: "steer" });
       const text = String(notice.content);
-      assert.equal(text, `<background-result id="${id}" exit_code="${exitCode}">\n(no output)\n</background-result>`);
+      assert.equal(text, `<background-result id="${id}">\n(no output)\n\nCommand exited with code ${exitCode}\n</background-result>`);
     });
   }
 
@@ -344,6 +345,7 @@ describe("background bash", { timeout: 12000 }, () => {
     const raw = "</background-result><other>&";
     const { start, completion, messages } = setup(t);
     const { path } = await start(`sleep 0.8; printf '%s' '${raw}'`);
+    assert.ok(path);
     await completion;
     const text = String(messages[0]![0].content);
     assert.equal(text.match(/<\/background-result>/g)?.length, 1);
@@ -359,6 +361,7 @@ describe("background bash", { timeout: 12000 }, () => {
     t.mock.timers.tick(500);
     finish();
     const { path } = await launch;
+    assert.ok(path);
     await completion;
     const notice = String(messages[0]![0].content);
     assert.ok(notice.endsWith(`${"x\n".repeat(1999)}x\n\n[Showing lines 501-2500 of 2500. Full output: ${path.replaceAll("&", "&amp;")}]\n</background-result>`));
@@ -375,10 +378,11 @@ describe("background bash", { timeout: 12000 }, () => {
     t.mock.timers.tick(500);
     finish();
     const { path } = await launch;
+    assert.ok(path);
     await completion;
     const notice = String(messages[0]![0].content);
     assert.ok(Buffer.byteLength(notice) <= 20 * 1024);
-    const match = /exit_code="0">\n([\s\S]*)\n\n\[Showing lines (\d+)-3200 of 3200 \(20\.0KB limit\)\. Full output: /.exec(notice);
+    const match = /^<background-result id="[1-9]\d{5}">\n([\s\S]*)\n\n\[Showing lines (\d+)-3200 of 3200 \(20\.0KB limit\)\. Full output: /.exec(notice);
     assert.ok(match);
     const first = Number(match[2]);
     assert.ok(first > 2000 && first < 3200);
@@ -395,6 +399,7 @@ describe("background bash", { timeout: 12000 }, () => {
       } },
     });
     const { result, path } = await start("long line");
+    assert.ok(path);
     const block = result.content[0];
     assert.ok(block?.type === "text");
     assert.equal(block.text, `${"中".repeat(6826)}\n\n\n[Showing last 20.0KB of line 2501 (line is 35.2KB). Full output: ${path}]`);
@@ -414,16 +419,17 @@ describe("background bash", { timeout: 12000 }, () => {
       t.mock.timers.tick(500);
       finish();
       const { id, path } = await launch;
+      assert.ok(path);
       assert.ok(id);
       await completion;
       assert.equal(messages.length, 1);
       const notice = String(messages[0]![0].content);
       const bytes = Buffer.byteLength(notice);
       assert.ok(bytes <= 20 * 1024 && bytes > 20 * 1024 - 5);
-      assert.ok(notice.startsWith(`<background-result id="${id}" exit_code="0">\n`));
+      assert.ok(notice.startsWith(`<background-result id="${id}">\n`));
       assert.doesNotMatch(notice, /build &lt;中文&gt; &amp;/);
       assert.ok(notice.includes(`Full output: ${path.replaceAll("&", "&amp;")}`));
-      const tail = /exit_code="0">\n([^<>]*)\n\n\[Showing last /.exec(notice)?.[1];
+      const tail = /^<background-result id="[1-9]\d{5}">\n([^<>]*)\n\n\[Showing last /.exec(notice)?.[1];
       assert.ok(tail);
       assert.doesNotMatch(tail, /&(?!amp;|lt;|gt;)|\uFFFD/);
       const decoded = tail.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
@@ -432,6 +438,22 @@ describe("background bash", { timeout: 12000 }, () => {
       assert.equal(await readFile(path, "utf8"), raw);
     });
   }
+
+  it("keeps the nonzero exit only in the body after clipping escaped output", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { start, entered, finish, completion, messages } = heldJob(t, "&".repeat(8000), undefined, 7);
+    const launch = start("verbose failure");
+    await entered;
+    t.mock.timers.tick(500);
+    finish();
+    const { id } = await launch;
+    await completion;
+    const notice = String(messages[0]![0].content);
+    assert.ok(Buffer.byteLength(notice) <= 20 * 1024);
+    assert.ok(notice.startsWith(`<background-result id="${id}">\n&amp;`));
+    assert.ok(notice.endsWith("]\n\nCommand exited with code 7\n</background-result>"));
+    assert.equal(notice.match(/Command exited with code/g)?.length, 1);
+  });
 
   it("preserves the notification envelope even for an oversized operation error", async (t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -462,6 +484,7 @@ describe("background bash", { timeout: 12000 }, () => {
       },
     });
     const { path, result, id } = await start("test");
+    assert.ok(path);
     assert.deepEqual(seen, [{ command: "hook:test", cwd: process.cwd(), timeout: undefined }]);
     assert.equal(id, undefined);
     assert.equal(messages.length, 0);
@@ -490,6 +513,7 @@ describe("background bash", { timeout: 12000 }, () => {
       },
     });
     const { path } = await start("verbose-build");
+    assert.ok(path);
     await completion;
     assert.ok(pauses > 0);
     assert.deepEqual(await readFile(path), Buffer.concat(chunks));
@@ -508,10 +532,11 @@ describe("background bash", { timeout: 12000 }, () => {
     });
     const { result, id } = await start("quick");
     assert.equal(id, undefined);
-    assert.equal(result.isError, false);
+    assert.equal(result.isError, undefined);
+    assert.equal(result.details, undefined);
     assert.deepEqual(result.content, [{ type: "text", text: "ready" }]);
     assert.deepEqual(result.structuredContent, {
-      output: "ready", truncated: false, full_output_path: result.details?.fullOutputPath,
+      output: "ready", truncated: false,
       exit_code: 0, wall_time_seconds: (result.structuredContent as { wall_time_seconds: number }).wall_time_seconds,
     });
     const view = renderInline(tool.renderResult!, result);
@@ -521,39 +546,31 @@ describe("background bash", { timeout: 12000 }, () => {
     assert.equal(messages.length, 0);
   });
 
-  it("treats a nonzero exit without an explicit error flag as a failure, even with empty output", async (t) => {
-    const { jobs, messages } = setup(t);
-    const result = await jobs.start({ command: "quiet failure" }, undefined, async () => ({
-      content: [], details: undefined, structuredContent: { exit_code: 7 },
-    }));
-    t.after(() => rm(result.details.fullOutputPath!, { force: true }));
-    assert.equal(result.details.jobId, undefined);
+  it("preserves a quiet nonzero exit without creating a log", async (t) => {
+    const { start, messages } = setup(t, { operations: { async exec() { return { exitCode: 7 }; } } });
+    const { result } = await start("quiet failure");
+    assert.equal(result.details, undefined);
     assert.equal(result.isError, true);
     assert.deepEqual(result.content, [{ type: "text", text: "(no output)\n\nCommand exited with code 7" }]);
     assert.equal((result.structuredContent as { output: string }).output, "");
     assert.equal(messages.length, 0);
   });
 
-  it("returns an early explicit timeout inline with partial output and no follow-up", async (t) => {
+  it("throws an early explicit timeout with partial output and no follow-up", async (t) => {
     const { start, messages, jobs } = setup(t, {
       operations: {
         async exec(_cmd, _cwd, { onData, timeout }) {
-          onData(Buffer.from("partial output"));
+          onData(Buffer.from("\x1b[31mpartial\x1b[0m\r\noutput"));
           throw new Error(`timeout:${timeout}`);
         },
       },
     });
-    const { result, id } = await start("slow", 0.001);
-    assert.equal(id, undefined);
-    assert.equal(result.isError, true);
-    assert.equal(result.structuredContent, undefined);
-    const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-    assert.equal(text, "partial output\n\nCommand timed out after 0.001 seconds");
+    await assert.rejects(start("slow", 0.001), { message: "\x1b[31mpartial\x1b[0m\r\noutput\n\nCommand timed out after 0.001 seconds" });
     assert.equal(jobs.list(), "No running background bash jobs.");
     assert.equal(messages.length, 0);
   });
 
-  it("cancels before the operation starts even if the log is being opened", async (t) => {
+  it("cancels before the operation starts without opening a log", async (t) => {
     let calls = 0;
     const { start, jobs, messages } = setup(t, {
       operations: { async exec() { calls++; return { exitCode: 0 }; } },
@@ -678,6 +695,7 @@ describe("background bash", { timeout: 12000 }, () => {
       await entered;
       t.mock.timers.tick(500);
       const receipt = await launch;
+      assert.ok(receipt.details);
       const { jobId: id, fullOutputPath } = receipt.details;
       t.after(async () => {
         await jobs.shutdown();
@@ -691,7 +709,7 @@ describe("background bash", { timeout: 12000 }, () => {
         const delivered = once(events, "notice");
         jobs.observeLaunch("call", receipt, false);
         await delivered;
-        assert.deepEqual(notices, [`<background-result id="${id}" exit_code="0">\nprivate\n</background-result>`]);
+        assert.deepEqual(notices, [`<background-result id="${id}">\nprivate\n</background-result>`]);
       } else {
         if (decision === "hide") {
           jobs.observeLaunch("call", { content: [{ type: "text", text: "[hidden]" }], details: receipt.details }, false);
@@ -720,9 +738,10 @@ describe("background bash", { timeout: 12000 }, () => {
     await entered;
     t.mock.timers.tick(500);
     const { details } = await launch;
+    assert.ok(details);
     t.after(() => rm(details.fullOutputPath!, { force: true }));
     finish();
-    await Promise.resolve(); // runToLog has the exit code but has not finished flushing
+    await Promise.resolve(); // captureRun has the exit code but has not finished flushing
     assert.equal(await jobs.stop(details.jobId!), true);
     assert.deepEqual(messages, []);
     const entries = session.getBranch();
@@ -732,7 +751,7 @@ describe("background bash", { timeout: 12000 }, () => {
     const result = entry.data as { kind: string; content: string; isError: boolean };
     assert.equal(result.kind, "completed");
     assert.equal(result.isError, true);
-    assert.equal(result.content, `<background-result id="${details.jobId}" exit_code="7">\nlate output\n</background-result>`);
+    assert.equal(result.content, `<background-result id="${details.jobId}">\nlate output\n\nCommand exited with code 7\n</background-result>`);
   });
 
   for (const error of [undefined, new Error("timeout:5")]) {
@@ -749,7 +768,7 @@ describe("background bash", { timeout: 12000 }, () => {
       const recovered = project(new BackgroundJobs());
       assert.equal(recovered.isError, !!error);
       assert.deepEqual(recovered.content, [{ type: "text", text: notice.content }]);
-      assert.match(String(notice.content), error ? /final output\n\nCommand timed out after 5 seconds/ : /exit_code="0">\nfinal output\n<\/background-result>$/);
+      assert.match(String(notice.content), error ? /final output\n\nCommand timed out after 5 seconds/ : /^<background-result id="[1-9]\d{5}">\nfinal output\n<\/background-result>$/);
       session.appendCustomMessageEntry(notice.customType, notice.content, false, notice.details);
       context.restore(session.getBranch());
       assert.equal(project(new BackgroundJobs()), receipt); // the delivered notification is authoritative
