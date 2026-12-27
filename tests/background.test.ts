@@ -1,26 +1,35 @@
 import assert from "node:assert/strict";
 import { EventEmitter, getEventListeners, once } from "node:events";
-import { readFile, rm, stat } from "node:fs/promises";
+import { readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname } from "node:path";
 import { Readable } from "node:stream";
 import { describe, it, type TestContext } from "node:test";
 import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import {
+  type AgentToolResult,
   type BashToolOptions,
+  type ContextEvent,
   type ExtensionAPI,
   type ExtensionToolContext,
+  formatSize,
   initTheme,
+  SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import { Check } from "typebox/value";
 import { BackgroundJobs } from "../lib/background.ts";
+import { BackgroundContext, BACKGROUND_NOTICE, BACKGROUND_STATE } from "../lib/background-context.ts";
 import { createDefaultTimeoutBashToolDefinition } from "../lib/bash-timeout.ts";
 
 function setup(t: TestContext, options: BashToolOptions = {}) {
   const events = new EventEmitter();
   const messages: Parameters<ExtensionAPI["sendMessage"]>[] = [];
   const completion = once(events, "result");
+  const session = SessionManager.inMemory(process.cwd());
   const jobs = new BackgroundJobs({
+    appendEntry(type, data) {
+      session.appendCustomEntry(type, data);
+    },
     sendMessage(message, delivery) {
       messages.push([message, delivery]);
       events.emit("result");
@@ -48,7 +57,7 @@ function setup(t: TestContext, options: BashToolOptions = {}) {
     }
     return { result, path: fullOutputPath, id: jobId };
   }
-  return { jobs, start, messages, completion, tool, ctx };
+  return { jobs, start, messages, completion, tool, ctx, session };
 }
 
 // Hold the operation open independently of the startup timer and real file I/O.
@@ -70,6 +79,32 @@ function heldJob(t: TestContext, output = "partial output", failure?: Error) {
     },
   });
   return { ...fixture, entered, finish: () => events.emit("release") };
+}
+
+async function launchedJob(t: TestContext, output: string, failure?: Error) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const fixture = heldJob(t, output, failure);
+  const launch = fixture.start("background");
+  await fixture.entered;
+  t.mock.timers.tick(500);
+  const { result, id, path } = await launch;
+  assert.ok(id);
+  const receipt = {
+    role: "toolResult" as const, toolName: "bash", toolCallId: "call", timestamp: 1,
+    content: result.content, details: { jobId: id, fullOutputPath: path }, isError: false,
+  };
+  const entryId = fixture.session.appendMessage(receipt);
+  const context = new BackgroundContext();
+  function project(jobs = fixture.jobs, messages: ContextEvent["messages"] = [receipt]) {
+    const projected = context.project(messages, fixture.session.getBranch(), jobs)?.messages[0] ?? messages[0];
+    assert.ok(projected?.role === "toolResult");
+    return projected;
+  }
+  function terminalEntries() {
+    return fixture.session.getBranch().filter((e) => e.type === "custom" && e.customType === BACKGROUND_STATE &&
+      (e.data as { kind: string }).kind !== "preview");
+  }
+  return { ...fixture, receipt, id, path, entryId, context, project, terminalEntries };
 }
 
 type Render = NonNullable<ReturnType<typeof createDefaultTimeoutBashToolDefinition>["renderResult"]>;
@@ -212,6 +247,56 @@ describe("background bash", { timeout: 12000 }, () => {
     assert.equal(await readFile(path, "utf8"), raw);
   });
 
+  it("reports the original 2,500-line range in an asynchronous completion", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { start, entered, finish, messages, completion } = heldJob(t, "x\n".repeat(2500));
+    const launch = start("many lines");
+    await entered;
+    t.mock.timers.tick(500);
+    finish();
+    const { path } = await launch;
+    await completion;
+    const notice = String(messages[0]![0].content);
+    assert.ok(notice.endsWith(`${"x\n".repeat(1999)}x\n\n[Showing lines 501-2500 of 2500. Full output: ${path.replaceAll("&", "&amp;")}]\n</background-result>`));
+    assert.equal(notice.match(/Full output:/g)?.length, 1);
+  });
+
+  it("counts only the complete lines left after XML expansion, including an unterminated last line", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const rows = Array.from({ length: 3200 }, (_, i) => `${i + 1}:中文&&&&`);
+    const raw = rows.join("\n");
+    const { start, entered, finish, messages, completion } = heldJob(t, raw);
+    const launch = start("verbose & build");
+    await entered;
+    t.mock.timers.tick(500);
+    finish();
+    const { path } = await launch;
+    await completion;
+    const notice = String(messages[0]![0].content);
+    assert.ok(Buffer.byteLength(notice) <= 20 * 1024);
+    const match = /completed \(exit code 0\)\n\n([\s\S]*)\n\n\[Showing lines (\d+)-3200 of 3200 \(20\.0KB limit\)\. Full output: /.exec(notice);
+    assert.ok(match);
+    const first = Number(match[2]);
+    assert.ok(first > 2000 && first < 3200);
+    assert.equal(match[1], rows.slice(first - 1).join("\n").replaceAll("&", "&amp;"));
+    assert.equal(await readFile(path, "utf8"), raw);
+  });
+
+  it("tracks a partial UTF-8 line across chunks, including a trailing blank line", async (t) => {
+    const raw = Buffer.from("x\n".repeat(2500) + "中".repeat(12000) + "\n\n");
+    const { start } = setup(t, {
+      operations: { async exec(_cmd, _cwd, { onData }) {
+        for (let i = 0; i < raw.length; i += 997) onData(raw.subarray(i, i + 997));
+        return { exitCode: 0 };
+      } },
+    });
+    const { result, path } = await start("long line");
+    const block = result.content[0];
+    assert.ok(block?.type === "text");
+    assert.equal(block.text, `completed (exit code 0)\n\n${"中".repeat(6826)}\n\n\n[Showing last 20.0KB of line 2501 (line is 35.2KB). Full output: ${path}]`);
+    assert.deepEqual(await readFile(path), raw);
+  });
+
   for (const [label, raw] of [
     ["30,000 ampersands", "&".repeat(30_000)],
     ["expansion below the raw byte limit", "&".repeat(5_000)],
@@ -234,11 +319,12 @@ describe("background bash", { timeout: 12000 }, () => {
       assert.ok(notice.startsWith(`<background-result id="${id}" exit_code="0">\n`));
       assert.match(notice, /build &lt;中文&gt; &amp;/);
       assert.ok(notice.includes(`Full output: ${path.replaceAll("&", "&amp;")}`));
-      const tail = /\[Output truncated; showing tail\]\n([^<>]*)\n<\/background-result>$/.exec(notice)?.[1];
+      const tail = /completed \(exit code 0\)\n\n([^<>]*)\n\n\[Showing last /.exec(notice)?.[1];
       assert.ok(tail);
       assert.doesNotMatch(tail, /&(?!amp;|lt;|gt;)|\uFFFD/);
       const decoded = tail.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
       assert.ok(raw.endsWith(decoded));
+      assert.ok(notice.includes(`[Showing last ${formatSize(Buffer.byteLength(decoded))} of line 1 (line is ${formatSize(Buffer.byteLength(raw))}). Full output: `));
       assert.equal(await readFile(path, "utf8"), raw);
     });
   }
@@ -279,7 +365,7 @@ describe("background bash", { timeout: 12000 }, () => {
     assert.equal((result.structuredContent as { exit_code: number }).exit_code, 7);
     const text = result.content[0]?.type === "text" ? result.content[0].text : "";
     assert.match(text, /failed \(exit code 7\)/);
-    assert.match(text, /truncated[\s\S]*last/);
+    assert.ok(text.endsWith(`last\n\n[Showing lines 3-3 of 3 (20.0KB limit). Full output: ${path}]`));
     assert.doesNotMatch(text, /first/);
     assert.ok(text.includes(path));
     assert.equal(renderInline(tool.renderResult!, result).match(/Full output:/g)?.length, 1);
@@ -307,9 +393,9 @@ describe("background bash", { timeout: 12000 }, () => {
     assert.ok(pauses > 0);
     assert.deepEqual(await readFile(path), Buffer.concat(chunks));
     const notice = String(messages[0]![0].content);
-    assert.match(notice, /Output truncated/);
+    assert.match(notice, /of line 1 \(line is 2\.0MB\)\. Full output:/);
     assert.equal(Buffer.byteLength(notice), 20 * 1024);
-    assert.ok(notice.endsWith("`".repeat(100) + "\n</background-result>"));
+    assert.ok(notice.includes("`".repeat(100) + "\n\n[Showing last "));
   });
 
   it("returns fast success inline without registering a follow-up", async (t) => {
@@ -366,6 +452,50 @@ describe("background bash", { timeout: 12000 }, () => {
     assert.equal(messages.length, 0);
   });
 
+  it("cancels before the operation starts even if the log is being opened", async (t) => {
+    let calls = 0;
+    const { start, jobs, messages } = setup(t, {
+      operations: { async exec() { calls++; return { exitCode: 0 }; } },
+    });
+    const turn = new AbortController();
+    const launch = start("never ran", undefined, turn.signal);
+    turn.abort();
+    await assert.rejects(launch, { message: "Operation aborted" });
+    assert.equal(calls, 0);
+    assert.equal(jobs.list(), "No running background bash jobs.");
+    assert.deepEqual(messages, []);
+  });
+
+  it("distinguishes a running but silent command from an unstarted operation", async (t) => {
+    const turn = new AbortController();
+    const { start, entered, finish, messages } = heldJob(t, "");
+    const launch = start("silent", undefined, turn.signal);
+    await entered;
+    turn.abort();
+    finish();
+    await assert.rejects(launch, { message: "Command aborted" });
+    assert.deepEqual(messages, []);
+  });
+
+  it("uses only a filtered, UTF-8-safe tail when aborted before the pipe drains", async (t) => {
+    const turn = new AbortController();
+    const { start, messages } = setup(t, {
+      operations: { async exec(_cmd, _cwd, { onData }) {
+        const bytes = Buffer.from("first\n" + "中".repeat(30_000) + "\x1b[31mend\x1b[0m\x00");
+        onData(bytes.subarray(0, 100));
+        onData(bytes.subarray(100));
+        turn.abort();
+        throw new Error("aborted");
+      } },
+    });
+    await assert.rejects(start("verbose", undefined, turn.signal), (error: Error) => {
+      assert.match(error.message, /^中+end\n\nCommand aborted$/);
+      assert.ok(Buffer.byteLength(error.message) <= 20 * 1024);
+      return true;
+    });
+    assert.deepEqual(messages, []);
+  });
+
   for (const ms of [1, 500]) {
     it(`lets abort at ${ms}ms win before handoff, without waiting for cleanup`, async (t) => {
       t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -378,7 +508,7 @@ describe("background bash", { timeout: 12000 }, () => {
       // At 500ms the timer has fired, but its Promise continuation has not run yet.
       turn.abort();
       try {
-        await assert.rejects(launch, /Command aborted/);
+        await assert.rejects(launch, { message: "partial output\n\nCommand aborted" });
         assert.equal(getEventListeners(turn.signal, "abort").length, 0);
         assert.ok(jobs.list().includes(path));
       } finally {
@@ -389,6 +519,128 @@ describe("background bash", { timeout: 12000 }, () => {
       assert.equal(messages.length, 0);
     });
   }
+
+  for (const [label, raw, expected] of [
+    ["silent", "", "Background command aborted"],
+    ["filtered", "\x1b[32m已有输出\x1b[0m\x07", "已有输出\n\nBackground command aborted"],
+    ["line-limited", "old\n".repeat(500) + "x\n".repeat(2000), "x\n".repeat(2000) + "\nBackground command aborted"],
+  ] as const) {
+    it(`stops a ${label} job once and waits for cleanup without notifying the model`, async (t) => {
+      const { id, jobs, finish, messages, context, session, project, receipt, terminalEntries } = await launchedJob(t, raw);
+      context.restore(session.getBranch());
+      assert.equal(project(), receipt); // live, even when the session tree is re-read
+      let stopped = false;
+      const stopping = jobs.stop(id).then((value) => { stopped = value; });
+      await nextTurn();
+      assert.equal(stopped, false);
+      assert.equal(project(), receipt);
+      finish();
+      await stopping;
+      assert.equal(stopped, true);
+      assert.equal(await jobs.stop(id), false);
+      assert.deepEqual(messages, []);
+      assert.equal(terminalEntries().length, 1);
+      assert.equal(project().isError, true);
+      assert.deepEqual(project().content, [{ type: "text", text: expected }]);
+      assert.ok(receipt.details.jobId && !receipt.isError);
+    });
+  }
+
+  it("keeps just one terminal outcome if stop and exit race in the same turn", async (t) => {
+    const { id, jobs, finish, messages, project, terminalEntries } = await launchedJob(t, "partial");
+    finish();
+    await Promise.all([jobs.stop(id), jobs.shutdown()]);
+    assert.equal(terminalEntries().length, 1);
+    assert.deepEqual(messages, []);
+    assert.deepEqual(project().content, [{ type: "text", text: "partial\n\nBackground command aborted" }]);
+  });
+
+  it("preserves a completed exit if stop arrives while its log is still flushing", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { jobs, session, messages } = setup(t);
+    const events = new EventEmitter();
+    const entered = once(events, "entered");
+    let finish!: () => void;
+    const launch = jobs.start({ command: "failed", toolCallId: "race" }, undefined, (_signal, onData) =>
+      new Promise<AgentToolResult<undefined>>((resolve) => {
+        finish = () => {
+          onData(Buffer.from("late output"));
+          resolve({ content: [], details: undefined, structuredContent: { exit_code: 7 } });
+        };
+        events.emit("entered");
+      }));
+    await entered;
+    t.mock.timers.tick(500);
+    const { details } = await launch;
+    t.after(() => rm(details.fullOutputPath!, { force: true }));
+    finish();
+    await Promise.resolve(); // runToLog has the exit code but has not finished flushing
+    assert.equal(await jobs.stop(details.jobId!), true);
+    assert.deepEqual(messages, []);
+    const entries = session.getBranch();
+    assert.equal(entries.length, 1);
+    const entry = entries[0]!;
+    assert.ok(entry.type === "custom" && entry.customType === BACKGROUND_STATE);
+    const result = entry.data as { kind: string; content: string; isError: boolean };
+    assert.equal(result.kind, "completed");
+    assert.equal(result.isError, true);
+    assert.match(result.content, /failed \(exit code 7\)\n\nlate output/);
+  });
+
+  for (const error of [undefined, new Error("timeout:5")]) {
+    it(`restores the real ${error ? "timeout" : "success"} if the completion was queued but not delivered`, async (t) => {
+      const { id, jobs, finish, messages, completion, session, project, context, receipt, terminalEntries } =
+        await launchedJob(t, "final output", error);
+      finish();
+      await completion;
+      assert.equal(await jobs.stop(id), false);
+      assert.equal(messages.length, 1);
+      assert.equal(terminalEntries().length, 1);
+      const [notice] = messages[0]!;
+      context.restore(session.getBranch());
+      const recovered = project(new BackgroundJobs());
+      assert.equal(recovered.isError, !!error);
+      assert.deepEqual(recovered.content, [{ type: "text", text: notice.content }]);
+      assert.match(String(notice.content), error ? /Command timed out after 5 seconds/ : /completed \(exit code 0\)/);
+      session.appendCustomMessageEntry(notice.customType, notice.content, false, notice.details);
+      context.restore(session.getBranch());
+      assert.equal(project(new BackgroundJobs()), receipt); // the delivered notification is authoritative
+    });
+  }
+
+  it("recovers lost jobs from this branch and call only, never from a path in the receipt", async (t) => {
+    const { id, path, entryId, session, context, project, receipt, finish, completion } =
+      await launchedJob(t, "\x1b[32mpartial\x1b[0m\x01");
+    finish();
+    await completion;
+    session.appendCustomMessageEntry(BACKGROUND_NOTICE, "other branch", false, { jobId: id, toolCallId: "call" });
+    session.branch(entryId);
+    session.appendCustomMessageEntry(BACKGROUND_NOTICE, "wrong call", false, { jobId: id, toolCallId: "different" });
+    session.appendCustomEntry(BACKGROUND_STATE, { jobId: id, toolCallId: "different", kind: "aborted", output: "secret" });
+    session.appendCustomEntry(BACKGROUND_STATE, { jobId: "1111111111111111", toolCallId: "call", kind: "aborted", output: "secret" });
+    await writeFile(path, "file contents must never be returned");
+    context.restore(session.getBranch());
+    const resumed = new BackgroundJobs();
+    assert.deepEqual(project(resumed).content, [{ type: "text", text: "partial\n\nBackground command aborted" }]);
+    const other = { ...receipt, toolCallId: "other" };
+    assert.equal(project(resumed, [other]), other);
+    const redacted = { ...receipt, content: [{ type: "text" as const, text: "[filtered]" }] };
+    assert.equal(project(resumed, [redacted]), redacted);
+    const nested = { ...receipt, toolName: "codemode" };
+    assert.equal(project(resumed, [nested]), nested);
+
+    // Legacy receipt with no trusted snapshot, even though the file exists.
+    const legacyId = "1234567890abcdef";
+    const legacy = {
+      ...receipt, details: { jobId: legacyId, fullOutputPath: path },
+      content: [{ type: "text" as const, text: `Started background bash job ${legacyId}.\nFull output: ${path}` }],
+    };
+    session.appendMessage(legacy);
+    context.restore(session.getBranch());
+    assert.deepEqual(project(resumed, [legacy]).content, [{ type: "text", text: "Background command aborted" }]);
+    session.appendCustomMessageEntry(BACKGROUND_NOTICE, "legacy notice", false, { jobId: legacyId });
+    assert.equal(project(resumed, [legacy]), legacy);
+  });
 
   it("waits for a concurrent /bg stop during startup before completing shutdown", async (t) => {
     const { start, jobs, messages, entered, finish } = heldJob(t);
@@ -436,7 +688,7 @@ describe("background bash", { timeout: 12000 }, () => {
     for (const timeout of [0, -2, Infinity, 2_147_484]) {
       await assert.rejects(start("noop", timeout), /Invalid timeout/);
     }
-    await assert.rejects(start("noop", undefined, AbortSignal.abort()), /Command aborted/);
+    await assert.rejects(start("noop", undefined, AbortSignal.abort()), { message: "Operation aborted" });
     assert.equal(calls, 0);
     assert.equal(messages.length, 0);
   });

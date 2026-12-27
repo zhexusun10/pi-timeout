@@ -1,5 +1,6 @@
 import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { BackgroundJobs } from "../lib/background.ts";
+import { BackgroundContext } from "../lib/background-context.ts";
 import { createDefaultTimeoutBashToolDefinition } from "../lib/bash-timeout.ts";
 import { readTimeoutSettings, writeTimeoutSettings } from "../lib/config.ts";
 import { applyBackground, registerTimeoutCommand, type TimeoutCommandController } from "../lib/timeout-command.ts";
@@ -27,6 +28,7 @@ export default function piTimeout(pi: ExtensionAPI): void {
   let { defaultTimeoutSeconds, backgroundEnabled } = readTimeoutSettings();
   let currentCwd = process.cwd();
   const backgroundJobs = new BackgroundJobs(pi);
+  const backgroundContext = new BackgroundContext();
 
   const registerBash = (): void => {
     pi.registerTool(
@@ -56,7 +58,9 @@ export default function piTimeout(pi: ExtensionAPI): void {
 
   pi.on("session_start", (_event, ctx) => {
     const settings = readTimeoutSettings();
-    const recorded = getRecordedBackgroundEnabled(ctx.sessionManager.getBranch());
+    const branch = ctx.sessionManager.getBranch();
+    backgroundContext.restore(branch);
+    const recorded = getRecordedBackgroundEnabled(branch);
     currentCwd = ctx.cwd;
     defaultTimeoutSeconds = settings.defaultTimeoutSeconds;
     backgroundEnabled = recorded ?? settings.backgroundEnabled;
@@ -65,6 +69,9 @@ export default function piTimeout(pi: ExtensionAPI): void {
     if (recorded === undefined) pi.appendEntry(BACKGROUND_ENTRY, backgroundEnabled);
   });
 
+  pi.on("session_tree", (_event, ctx) => backgroundContext.restore(ctx.sessionManager.getBranch()));
+  pi.on("context", (event, ctx) =>
+    backgroundContext.project(event.messages, ctx.sessionManager.getBranch(), backgroundJobs));
   pi.on("session_shutdown", () => backgroundJobs.shutdown());
 
   registerTimeoutCommand(pi, controller);

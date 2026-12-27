@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { fauxAssistantMessage, fauxProvider, fauxToolCall, getToolStateChanges, toToolDeclaration } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall, getToolStateChanges, toToolDeclaration, type ToolResultMessage } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import {
   createAgentSession,
@@ -328,6 +328,69 @@ describe("pi-timeout extension", () => {
       } finally {
         await shutdown({ type: "session_shutdown", reason: "quit" }, ctx);
         for (const path of logs) rmSync(path, { force: true });
+      }
+    });
+  });
+
+  it("silently stops a real job and replaces only the model receipt, including after reopening the session", async () => {
+    await withIsolatedSettings(async (settingsPath) => {
+      const dir = join(settingsPath, "..", "sessions");
+      const manager = SessionManager.create(process.cwd(), dir);
+      const model = fauxProvider({ tokensPerSecond: 100_000 });
+      const requests: ToolResultMessage[] = [];
+      const inspect = ({ messages }: { messages: readonly { role: string }[] }) => {
+        const results = messages.filter((m): m is ToolResultMessage => m.role === "toolResult");
+        assert.equal(results.length, 1);
+        requests.push(results[0]!);
+        assert.doesNotMatch(JSON.stringify(messages), /<background-result/);
+        return fauxAssistantMessage("ok");
+      };
+      model.setResponses([
+        fauxAssistantMessage(fauxToolCall("bash", {
+          command: "printf '\\033[31mready\\033[0m\\001\\n'; sleep 15", background: true,
+        }), { stopReason: "toolUse" }),
+        inspect, inspect, inspect,
+      ]);
+      const session = await startSession(settingsPath, { sessionManager: manager, model: model.getModel() });
+      let path: string | undefined;
+      try {
+        session.modelRuntime.registerNativeProvider(model.provider);
+        await session.prompt("start");
+        const receipt = requests[0]!;
+        assert.equal(receipt.isError, false);
+        const { jobId, fullOutputPath } = receipt.details as { jobId: string; fullOutputPath: string };
+        path = fullOutputPath;
+        assert.match(jobId, /^[a-f0-9]{16}$/);
+        await session.prompt(`/bg stop ${jobId}`);
+        assert.equal(model.state.callCount, 2);
+        await session.prompt("continue");
+        assert.equal(model.state.callCount, 3);
+        const history = manager.getBranch().find((e) => e.type === "message" && e.message.role === "toolResult");
+        assert.ok(history?.type === "message" && history.message.role === "toolResult");
+        assert.deepEqual(history.message.content, receipt.content);
+        assert.equal(history.message.isError, false);
+        assert.ok(!manager.getBranch().some((e) => e.type === "custom_message"));
+      } finally {
+        session.dispose();
+        if (path) rmSync(path, { force: true });
+      }
+
+      const resumed = await startSession(settingsPath, {
+        sessionManager: SessionManager.open(manager.getSessionFile()!, dir), model: model.getModel(),
+        sessionStartEvent: { type: "session_start", reason: "resume" },
+      });
+      try {
+        resumed.modelRuntime.registerNativeProvider(model.provider);
+        await resumed.prompt("resume");
+        assert.equal(requests.length, 3);
+        for (const result of requests.slice(1)) {
+          assert.equal(result.toolCallId, requests[0]!.toolCallId);
+          assert.equal(result.isError, true);
+          assert.deepEqual(result.content, [{ type: "text", text: "ready\n\nBackground command aborted" }]);
+          assert.equal(result.details, undefined);
+        }
+      } finally {
+        resumed.dispose();
       }
     });
   });

@@ -7,6 +7,7 @@ import {
   DEFAULT_MAX_BYTES,
   DEFAULT_MAX_LINES,
   type ExtensionToolContext,
+  formatSize,
   truncateTail,
 } from "@earendil-works/pi-coding-agent";
 import { Check } from "typebox/value";
@@ -85,7 +86,8 @@ describe("foreground Bash output", () => {
         wall_time_seconds: (result.structuredContent as { wall_time_seconds: number }).wall_time_seconds,
       });
       const block = result.content[0];
-      assert.ok(block?.type === "text" && block.text.startsWith("b".repeat(limit)) && block.text.includes(path));
+      assert.equal(block?.type, "text");
+      assert.equal(block.text, `${"b".repeat(limit)}\n\n[Showing last 20.0KB of line 1 (line is ${formatSize(size)}). Full output: ${path}]`);
     });
   }
 
@@ -119,10 +121,51 @@ describe("foreground Bash output", () => {
             assert.equal(result.details?.truncation?.truncatedBy, "lines");
             assert.equal(result.details?.truncation?.totalLines, lines);
           }
+          const block = result.content[0];
+          assert.ok(block?.type === "text");
+          const status = background ? "completed (exit code 0)\n\n" : "";
+          assert.equal(block.text, `${status}${expected.content}\n\n[Showing lines ${lines - 1999}-${lines} of ${lines}. Full output: ${path}]`);
         }
       }
     });
   }
+
+  it("recomputes the byte-limited range from Pi's original totals, including a final blank line", async (t) => {
+    const line = "x".repeat(1023) + "\n";
+    const output = line.repeat(80) + "\n";
+    const tool = foreground(async (_cmd, _cwd, { onData }) => {
+      onData(Buffer.from(output));
+      return { exitCode: 0 };
+    });
+    for (const background of [false, true]) {
+      const result = await tool.execute("range", { command: "test", background }, undefined, undefined, ctx);
+      const path = result.details?.fullOutputPath;
+      assert.ok(path);
+      t.after(() => rm(path, { force: true }));
+      const status = background ? "completed (exit code 0)\n\n" : "";
+      assert.deepEqual(result.content, [{
+        type: "text",
+        text: `${status}${line.repeat(20)}\n\n[Showing lines 61-81 of 81 (20.0KB limit). Full output: ${path}]`,
+      }]);
+    }
+  });
+
+  it("reports the original size of a newline-terminated line already cut by Pi", async (t) => {
+    const output = "before\n" + "x".repeat(80 * 1024) + "\n";
+    const tool = foreground(async (_cmd, _cwd, { onData }) => {
+      onData(Buffer.from(output));
+      return { exitCode: 0 };
+    });
+    for (const background of [false, true]) {
+      const result = await tool.execute("long", { command: "test", background }, undefined, undefined, ctx);
+      const path = result.details?.fullOutputPath;
+      assert.ok(path);
+      t.after(() => rm(path, { force: true }));
+      const block = result.content[0];
+      assert.ok(block?.type === "text");
+      assert.ok(block.text.endsWith(`[Showing last 20.0KB of line 2 (line is 80.0KB). Full output: ${path}]`));
+    }
+  });
 
   it("preserves UTF-8, empty lines, and a failing exit status", async (t) => {
     const output = "开".repeat(9000) + "\n\n最后一行";
@@ -141,7 +184,8 @@ describe("foreground Bash output", () => {
     assert.equal(result.details?.truncation?.content, "\n最后一行");
     assert.equal((result.structuredContent as { exit_code: number }).exit_code, 7);
     const block = result.content[0];
-    assert.ok(block?.type === "text" && block.text.endsWith("Command exited with code 7"));
+    assert.ok(block?.type === "text");
+    assert.equal(block.text, `\n最后一行\n\n[Showing lines 2-3 of 3 (20.0KB limit). Full output: ${path}]\n\nCommand exited with code 7`);
   });
 
   for (const size of [25 * 1024, 70 * 1024]) {
@@ -157,7 +201,7 @@ describe("foreground Bash output", () => {
       assert.ok(path);
       t.after(() => rm(path, { force: true }));
       assert.equal(await readFile(path, "utf8"), output);
-      assert.match(error.message, /^last\n\n\[Output truncated;[\s\S]*Default timeout: Command timed out after 120 seconds$/);
+      assert.equal(error.message, `last\n\n[Showing lines 2-2 of 2 (20.0KB limit). Full output: ${path}]\n\nDefault timeout: Command timed out after 120 seconds`);
     });
   }
 });

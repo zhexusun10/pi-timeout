@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   type AgentToolResult,
   type BashToolDetails,
+  formatSize,
   truncateTail,
   type TruncationResult,
 } from "@earendil-works/pi-coding-agent";
@@ -13,14 +14,13 @@ export const BASH_MAX_BYTES = 20 * 1024;
 
 // Keep Pi's line limit and UTF-8 handling. Only the byte budget changes.
 export function bashTail(text: string, previous?: TruncationResult): TruncationResult {
+  if (!previous?.truncated) return truncateTail(text, { maxBytes: BASH_MAX_BYTES });
+  if (previous.outputBytes <= BASH_MAX_BYTES) return { ...previous, maxBytes: BASH_MAX_BYTES };
+
+  // Pi joins retained lines without a terminator. Preserve a final blank line on the second pass.
+  if (text.endsWith("\n") && text.split("\n").length === previous.outputLines) text += "\n";
   const tail = truncateTail(text, { maxBytes: BASH_MAX_BYTES });
-  if (!previous?.truncated) return tail;
-  // Pi may already have retained only a tail. Keep the original totals for the TUI.
-  return {
-    ...tail, truncated: true, truncatedBy: tail.truncatedBy ?? previous.truncatedBy,
-    totalBytes: previous.totalBytes, totalLines: previous.totalLines,
-    lastLinePartial: tail.lastLinePartial || (!tail.truncated && previous.lastLinePartial),
-  };
+  return { ...tail, totalBytes: previous.totalBytes, totalLines: previous.totalLines };
 }
 
 type Result = AgentToolResult<BashToolDetails | undefined>;
@@ -31,8 +31,36 @@ function exceedsLimit(text: string, details?: BashToolDetails) {
   return details?.truncation?.truncated === true || Buffer.byteLength(text) > BASH_MAX_BYTES;
 }
 
-async function clippedOutput(output: string, original?: BashToolDetails) {
-  const truncation = bashTail(output, original?.truncation);
+// Match Pi's Bash footer using the range actually retained, not the pre-clipping snapshot.
+export function previewFooter(tail: TruncationResult, location: string, lineSize?: string) {
+  const start = tail.totalLines - tail.outputLines + 1;
+  if (tail.lastLinePartial) {
+    const size = lineSize ? ` (line is ${lineSize})` : "";
+    return `\n\n[Showing last ${formatSize(tail.outputBytes)} of line ${start}${size}. ${location}]`;
+  }
+  const limit = tail.truncatedBy === "bytes" ? ` (${formatSize(tail.maxBytes)} limit)` : "";
+  return `\n\n[Showing lines ${start}-${tail.totalLines} of ${tail.totalLines}${limit}. ${location}]`;
+}
+
+function partialLineSize(tail: TruncationResult, output: string, previous?: TruncationResult, nativeText?: string) {
+  if (!tail.lastLinePartial) return;
+  const snapshot = previous && output === previous.content;
+  if (snapshot && previous.lastLinePartial && tail.outputLines === previous.outputLines) {
+    // On timeout or beyond Pi's structured output limit, the footer can be the
+    // only record of the line size. A zero describes a trailing newline, not this line.
+    const size = nativeText?.slice(output.length).match(/^\n\n\[Showing last \S+ of line \d+ \(line is ([\d.]+[KM]?B)\)/)?.[1];
+    return size === "0B" ? undefined : size;
+  }
+  // Locate the partial line from the end without splitting a large structured result.
+  let end = output.length;
+  if (!snapshot && output.endsWith("\n")) end--;
+  for (let i = 1; i < tail.outputLines; i++) end = output.lastIndexOf("\n", end - 1);
+  const start = output.lastIndexOf("\n", end - 1) + 1;
+  return formatSize(Buffer.byteLength(output.slice(start, end)));
+}
+
+async function clippedOutput(output: string, original?: BashToolDetails, nativeText?: string) {
+  const truncation = bashTail(original?.truncation?.content ?? output, original?.truncation);
   let { fullOutputPath, fullOutputError } = original ?? {};
   // Pi already saves output above its own limit. Only fill the gap between
   // the two byte limits, never write a second log from a partial snapshot.
@@ -46,7 +74,8 @@ async function clippedOutput(output: string, original?: BashToolDetails) {
     }
   }
   const location = fullOutputPath ? `Full output: ${fullOutputPath}` : `Could not save the full output: ${fullOutputError}`;
-  const text = `${truncation.content}\n\n[Output truncated; showing tail. ${location}]`;
+  const size = partialLineSize(truncation, output, original?.truncation, nativeText);
+  const text = truncation.content + previewFooter(truncation, location, size);
   return { text, truncation, fullOutputPath, fullOutputError };
 }
 
@@ -70,15 +99,18 @@ export async function runForeground(run: (update: Update) => Promise<Result>, on
     if (!(error instanceof Error) || block?.type !== "text" || !exceedsLimit(block.text, last?.details)) throw error;
     const separator = error.message.lastIndexOf("\n\n");
     if (separator < block.text.length || !error.message.startsWith(block.text)) throw error;
-    const clipped = await clippedOutput(block.text, last?.details);
+    const clipped = await clippedOutput(block.text, last?.details, error.message);
     throw new Error(clipped.text + error.message.slice(separator), { cause: error });
   }
 
   const value = result.structuredContent;
   if (!value || typeof value !== "object" || !("output" in value) || typeof value.output !== "string") return result;
   if (!exceedsLimit(value.output, result.details)) return result;
-  const output = result.details?.truncation?.content ?? value.output;
-  const { text, truncation, fullOutputPath, fullOutputError } = await clippedOutput(output, result.details);
+  const output = value.truncated ? result.details?.truncation?.content ?? value.output : value.output;
+  const block = result.content[0];
+  const { text, truncation, fullOutputPath, fullOutputError } = await clippedOutput(
+    output, result.details, block?.type === "text" ? block.text : undefined,
+  );
   const status = value.exit_code ? `\n\nCommand exited with code ${value.exit_code}` : "";
   return {
     ...result,
