@@ -12,8 +12,8 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
-  abortedText, BASH_MAX_BYTES, bashErrorSuffix, bashLogPath, bashResultParts, bashTail,
-  cleanTerminalText, clippedPreview, clippedResult, previewFooter,
+  abortedText, BASH_MAX_BYTES, bashErrorSuffix, bashLogPath, bashResultText, bashTail,
+  cleanTerminalText, clippedPreview, clippedResult,
 } from "./bash-output.ts";
 import { BACKGROUND_NOTICE, BACKGROUND_STATE, readReceipt, type BackgroundState } from "./background-context.ts";
 import { BackgroundJobIds, JOB_ID_PATTERN } from "./background-id.ts";
@@ -88,84 +88,16 @@ interface JobResult {
   isError: boolean;
 }
 
-const XML_ENTITIES = new Map([["&", "&amp;"], ["<", "&lt;"], [">", "&gt;"]]);
-
-function escapeXml(text: string): string {
-  return text.replace(/[&<>]/g, (char) => XML_ENTITIES.get(char)!);
-}
-
-type Footer = (visible: TruncationResult, lineSize?: string) => string;
-
-// XML expansion can force another cut even when the raw log fit in 20 KiB.
-// Prefer complete lines. If only blank lines would remain, keep part of the long line too.
-function fitEscapedTail(tail: TruncationResult, lineSize: string | undefined, formatFooter: Footer, budget: number) {
-  const lines = tail.content.split("\n", tail.outputLines);
-  const visible = { ...tail, truncatedBy: "bytes" as const, lastLinePartial: false };
-  let footer = "";
-  let used = 0;
-  let onlyBlank = true;
-  for (let i = lines.length - 1; i >= 0; --i) {
-    const line = lines[i]!;
-    const encoded = escapeXml(line);
-    const partial = i === 0 && tail.lastLinePartial;
-    visible.outputLines = lines.length - i;
-    const next = formatFooter(visible);
-    const bytes = used + Buffer.byteLength(encoded) + (footer ? 1 : 0);
-    if (partial || bytes + Buffer.byteLength(next) > budget) {
-      if (onlyBlank && (!footer || line.trim())) {
-        const size = partial ? lineSize : formatSize(Buffer.byteLength(line));
-        const clipped = fitPartialLine(lines.slice(i).join("\n"), visible, formatFooter, size, budget);
-        if (clipped) return clipped;
-      }
-      return footer ? escapeXml(lines.slice(i + 1).join("\n")) + footer : undefined;
-    }
-    onlyBlank &&= !line.trim();
-    used = bytes;
-    footer = next;
-  }
-  return footer ? escapeXml(lines.join("\n")) + footer : undefined;
-}
-
-function fitPartialLine(raw: string, tail: TruncationResult, formatFooter: Footer, size: string | undefined, budget: number) {
-  const visible = { ...tail, lastLinePartial: true, outputBytes: Buffer.byteLength(raw) };
-  // Count unescaped bytes for the label, but charge the actual XML and footer.
-  let bytes = Buffer.byteLength(escapeXml(raw));
-  let offset = 0;
-  for (const char of raw) {
-    if (bytes <= budget && bytes + Buffer.byteLength(formatFooter(visible, size)) <= budget) break;
-    if (char === "\n") return; // The caller can still show the complete blank lines.
-    bytes -= Buffer.byteLength(XML_ENTITIES.get(char) ?? char);
-    visible.outputBytes -= Buffer.byteLength(char);
-    offset += char.length;
-  }
-  if (offset === raw.length) return;
-  return escapeXml(raw.slice(offset)) + formatFooter(visible, size);
-}
-
 function completionMessage(id: string, path: string, result: JobResult) {
-  const open = `<background-result id="${id}">\n`;
-  const close = "\n</background-result>";
-
+  // The capture already applied the same limits as foreground Bash.
   const { tail, lineSize } = result;
-  // Reserve space for Pi's error suffix so truncation never drops a failure.
-  const error = cleanTerminalText(result.error ?? "") || (result.isError && !result.exitCode ? "failed" : undefined);
-  const body = bashResultParts(tail.content, result.exitCode, error);
-  const output = escapeXml(body.text);
-  const suffix = escapeXml(body.suffix) + close;
-  const budget = BASH_MAX_BYTES - Buffer.byteLength(open + suffix);
-  if (!tail.truncated && Buffer.byteLength(output) <= budget) return open + output + suffix;
-
-  const location = escapeXml(`Full output: ${path}`);
-  const formatFooter: Footer = (visible, size) => previewFooter(visible, location, size);
-  const footer = formatFooter(tail, lineSize);
-  if (tail.truncated && Buffer.byteLength(output + footer) <= budget) return open + output + footer + suffix;
-  const clipped = fitEscapedTail(tail, lineSize, formatFooter, budget);
-  if (clipped) return open + clipped + suffix;
-
-  // A custom operation's exception can itself exceed the entire message budget.
-  const header = open + location + "\n";
-  const note = "[Job details truncated]" + close;
-  return (Buffer.byteLength(header + note) <= BASH_MAX_BYTES ? header : open) + note;
+  const output = tail.truncated ? clippedPreview(tail, path, lineSize).text : tail.content;
+  let error = cleanTerminalText(result.error ?? "") || (result.isError && !result.exitCode ? "failed" : undefined);
+  // Custom operations can throw arbitrarily large errors. Never discard the captured output for one.
+  if (error && Buffer.byteLength(error) > BASH_MAX_BYTES) {
+    error = tail.truncated ? "[Job details truncated]" : `Full output: ${path}\n[Job details truncated]`;
+  }
+  return `<background-result id="${id}">\n${bashResultText(output, result.exitCode, error)}\n</background-result>`;
 }
 
 // Hold the startup bytes in the existing tail. Spill once, on byte overflow or

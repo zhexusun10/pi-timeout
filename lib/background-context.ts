@@ -84,9 +84,9 @@ export class BackgroundContext {
           }
           continue;
         }
+        // Only raw snapshots use the output limit; completed notices are already formatted.
         if (data.kind === "withheld") states.set(key, data);
-        else if (data.kind === "completed" && typeof data.content === "string" && typeof data.isError === "boolean" &&
-            Buffer.byteLength(data.content) <= BASH_MAX_BYTES) {
+        else if (data.kind === "completed" && typeof data.content === "string" && typeof data.isError === "boolean") {
           states.set(key, data);
         } else if ((data.kind === "aborted" || data.kind === "preview") && typeof data.output === "string" &&
             Buffer.byteLength(data.output) <= BASH_MAX_BYTES && states.get(key)?.kind !== "completed") {

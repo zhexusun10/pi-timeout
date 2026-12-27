@@ -447,10 +447,10 @@ describe("pi-timeout extension", () => {
         await session.agent.waitForIdle();
         assert.deepEqual(calls, [command]);
         assert.deepEqual(results, [command]);
-        assert.match(request, /before&lt;after&gt;&amp;/);
+        assert.match(request, /before<after>&/);
         const notice = manager.getBranch().find((e) => e.type === "custom_message" && e.customType === "bash-background-result");
         assert.ok(notice?.type === "custom_message");
-        assert.equal(notice.content, `<background-result id="${(notice.details as { jobId: string }).jobId}">\nbefore&lt;after&gt;&amp;\n</background-result>`);
+        assert.equal(notice.content, `<background-result id="${(notice.details as { jobId: string }).jobId}">\nbefore<after>&\n</background-result>`);
       } finally {
         session.dispose();
         if (path) rmSync(path, { force: true });

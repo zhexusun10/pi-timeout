@@ -22,10 +22,8 @@ export function cleanTerminalText(text: string) {
 }
 
 export function abortedText(output: string, status = "Background command aborted") {
-  const suffix = "\n\n" + status;
-  const tail = truncateTail(output, { maxBytes: BASH_MAX_BYTES - Buffer.byteLength(suffix) });
-  const text = cleanTerminalText(tail.content).replace(/\n+$/, "");
-  return text ? text + suffix : status;
+  const text = cleanTerminalText(bashTail(output).content).replace(/\n+$/, "");
+  return text ? text + "\n\n" + status : status;
 }
 
 // Keep Pi's line limit and UTF-8 handling. Only the byte budget changes.
@@ -48,15 +46,10 @@ function exceedsLimit(text: string, details?: BashToolDetails) {
 }
 
 // Match Pi when rebuilding a result from captured output rather than its native text.
-export function bashResultParts(output: string, exitCode: unknown, error?: string) {
-  const text = output || (error === undefined ? "(no output)" : "");
-  const status = error ?? (typeof exitCode === "number" && exitCode !== 0 ? `Command exited with code ${exitCode}` : "");
-  return { text, suffix: text && status ? "\n\n" + status : status };
-}
-
 export function bashResultText(output: string, exitCode: unknown, error?: string) {
-  const { text, suffix } = bashResultParts(output, exitCode, error);
-  return text + suffix;
+  if (error !== undefined) return output ? `${output}\n\n${error}` : error;
+  const text = output || "(no output)";
+  return typeof exitCode === "number" && exitCode !== 0 ? `${text}\n\nCommand exited with code ${exitCode}` : text;
 }
 
 // Match Pi's Bash footer using the range actually retained, not the pre-clipping snapshot.

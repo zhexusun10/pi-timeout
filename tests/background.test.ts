@@ -15,12 +15,14 @@ import {
   formatSize,
   initTheme,
   SessionManager,
+  truncateTail,
 } from "@earendil-works/pi-coding-agent";
 import { Check } from "typebox/value";
 import { BackgroundJobs, backgroundOutputSchema } from "../lib/background.ts";
 import { BackgroundJobIds, jobId } from "../lib/background-id.ts";
 import { BackgroundContext, BACKGROUND_NOTICE, BACKGROUND_STATE } from "../lib/background-context.ts";
 import { createDefaultTimeoutBashToolDefinition } from "../lib/bash-timeout.ts";
+import { BASH_MAX_BYTES } from "../lib/bash-output.ts";
 
 function setup(t: TestContext, options: BashToolOptions = {}, ids?: BackgroundJobIds) {
   const events = new EventEmitter();
@@ -341,16 +343,24 @@ describe("background bash", { timeout: 12000 }, () => {
     });
   }
 
-  it("escapes markup in output without echoing the command or modifying the actual log", async (t) => {
-    const raw = "</background-result><other>&";
-    const { start, completion, messages } = setup(t);
-    const { path } = await start(`sleep 0.8; printf '%s' '${raw}'`);
-    assert.ok(path);
+  it("preserves literal markup, shell syntax and closing tags in both output and the log", async (t) => {
+    const raw = "a && b\nArray<string>\n</background-result><other>&";
+    const { id, path, finish, completion, messages, project } = await launchedJob(t, raw);
+    finish();
     await completion;
-    const text = String(messages[0]![0].content);
-    assert.equal(text.match(/<\/background-result>/g)?.length, 1);
-    assert.equal(text.match(/&lt;\/background-result&gt;&lt;other&gt;&amp;/g)?.length, 1);
+    const expected = `<background-result id="${id}">\n${raw}\n</background-result>`;
+    assert.equal(messages[0]![0].content, expected);
+    assert.deepEqual(project(new BackgroundJobs()).content, [{ type: "text", text: expected }]);
     assert.equal(await readFile(path, "utf8"), raw);
+  });
+
+  it("leaves short ampersand-heavy output and error text unchanged", async (t) => {
+    const raw = "&".repeat(5000);
+    const error = new Error("failure: x < 1 && y > 2");
+    const { id, finish, completion, messages } = await launchedJob(t, raw, error);
+    finish();
+    await completion;
+    assert.equal(messages[0]![0].content, `<background-result id="${id}">\n${raw}\n\n${error.message}\n</background-result>`);
   });
 
   it("reports the original 2,500-line range in an asynchronous completion", async (t) => {
@@ -364,11 +374,11 @@ describe("background bash", { timeout: 12000 }, () => {
     assert.ok(path);
     await completion;
     const notice = String(messages[0]![0].content);
-    assert.ok(notice.endsWith(`${"x\n".repeat(1999)}x\n\n[Showing lines 501-2500 of 2500. Full output: ${path.replaceAll("&", "&amp;")}]\n</background-result>`));
+    assert.ok(notice.endsWith(`${"x\n".repeat(1999)}x\n\n[Showing lines 501-2500 of 2500. Full output: ${path}]\n</background-result>`));
     assert.equal(notice.match(/Full output:/g)?.length, 1);
   });
 
-  it("counts only the complete lines left after XML expansion, including an unterminated last line", async (t) => {
+  it("uses Pi’s complete-line tail before appending the footer and tags", async (t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
     const rows = Array.from({ length: 3200 }, (_, i) => `${i + 1}:中文&&&&`);
     const raw = rows.join("\n");
@@ -381,12 +391,9 @@ describe("background bash", { timeout: 12000 }, () => {
     assert.ok(path);
     await completion;
     const notice = String(messages[0]![0].content);
-    assert.ok(Buffer.byteLength(notice) <= 20 * 1024);
-    const match = /^<background-result id="[1-9]\d{5}">\n([\s\S]*)\n\n\[Showing lines (\d+)-3200 of 3200 \(20\.0KB limit\)\. Full output: /.exec(notice);
-    assert.ok(match);
-    const first = Number(match[2]);
-    assert.ok(first > 2000 && first < 3200);
-    assert.equal(match[1], rows.slice(first - 1).join("\n").replaceAll("&", "&amp;"));
+    const expected = truncateTail(raw, { maxBytes: BASH_MAX_BYTES });
+    const first = rows.length - expected.outputLines + 1;
+    assert.ok(notice.endsWith(`>\n${expected.content}\n\n[Showing lines ${first}-3200 of 3200 (20.0KB limit). Full output: ${path}]\n</background-result>`));
     assert.equal(await readFile(path, "utf8"), raw);
   });
 
@@ -408,40 +415,30 @@ describe("background bash", { timeout: 12000 }, () => {
 
   for (const [label, raw] of [
     ["30,000 ampersands", "&".repeat(30_000)],
-    ["expansion below the raw byte limit", "&".repeat(5_000)],
-    ["mixed UTF-8 and markup", "🌍<&>中".repeat(2_000) + "末尾</background-result>&"],
+    ["exactly 20 KiB", "&".repeat(BASH_MAX_BYTES)],
+    ["one byte over the limit", "x".repeat(BASH_MAX_BYTES + 1)],
+    ["mixed UTF-8 and markup", "🌍<&>中".repeat(3_000) + "末尾</background-result>&"],
   ] as const) {
-    it(`budgets the complete escaped notification for ${label}`, async (t) => {
-      t.mock.timers.enable({ apis: ["setTimeout"] });
-      const { start, entered, finish, messages, completion } = heldJob(t, raw);
-      const launch = start("build <中文> &");
-      await entered;
-      t.mock.timers.tick(500);
+    it(`keeps the full output allowance for ${label}, including on recovery`, async (t) => {
+      const { id, path, finish, messages, completion, project, context, session } = await launchedJob(t, raw);
       finish();
-      const { id, path } = await launch;
-      assert.ok(path);
-      assert.ok(id);
       await completion;
+      const expected = truncateTail(raw, { maxBytes: BASH_MAX_BYTES });
+      const footer = expected.truncated
+        ? `\n\n[Showing last ${formatSize(expected.outputBytes)} of line 1 (line is ${formatSize(expected.totalBytes)}). Full output: ${path}]`
+        : "";
+      const notice = `<background-result id="${id}">\n${expected.content}${footer}\n</background-result>`;
       assert.equal(messages.length, 1);
-      const notice = String(messages[0]![0].content);
-      const bytes = Buffer.byteLength(notice);
-      assert.ok(bytes <= 20 * 1024 && bytes > 20 * 1024 - 5);
-      assert.ok(notice.startsWith(`<background-result id="${id}">\n`));
-      assert.doesNotMatch(notice, /build &lt;中文&gt; &amp;/);
-      assert.ok(notice.includes(`Full output: ${path.replaceAll("&", "&amp;")}`));
-      const tail = /^<background-result id="[1-9]\d{5}">\n([^<>]*)\n\n\[Showing last /.exec(notice)?.[1];
-      assert.ok(tail);
-      assert.doesNotMatch(tail, /&(?!amp;|lt;|gt;)|\uFFFD/);
-      const decoded = tail.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
-      assert.ok(raw.endsWith(decoded));
-      assert.ok(notice.includes(`[Showing last ${formatSize(Buffer.byteLength(decoded))} of line 1 (line is ${formatSize(Buffer.byteLength(raw))}). Full output: `));
+      assert.equal(messages[0]![0].content, notice);
+      context.restore(session.getBranch());
+      assert.deepEqual(project(new BackgroundJobs()).content, [{ type: "text", text: notice }]);
       assert.equal(await readFile(path, "utf8"), raw);
     });
   }
 
-  it("keeps the nonzero exit only in the body after clipping escaped output", async (t) => {
+  it("keeps the nonzero exit only in the body after clipping output", async (t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
-    const { start, entered, finish, completion, messages } = heldJob(t, "&".repeat(8000), undefined, 7);
+    const { start, entered, finish, completion, messages } = heldJob(t, "&".repeat(30_000), undefined, 7);
     const launch = start("verbose failure");
     await entered;
     t.mock.timers.tick(500);
@@ -449,15 +446,14 @@ describe("background bash", { timeout: 12000 }, () => {
     const { id } = await launch;
     await completion;
     const notice = String(messages[0]![0].content);
-    assert.ok(Buffer.byteLength(notice) <= 20 * 1024);
-    assert.ok(notice.startsWith(`<background-result id="${id}">\n&amp;`));
+    assert.ok(notice.startsWith(`<background-result id="${id}">\n${"&".repeat(BASH_MAX_BYTES)}\n\n[Showing last `));
     assert.ok(notice.endsWith("]\n\nCommand exited with code 7\n</background-result>"));
     assert.equal(notice.match(/Command exited with code/g)?.length, 1);
   });
 
   it("preserves the notification envelope even for an oversized operation error", async (t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
-    const { start, entered, finish, messages, completion } = heldJob(t, "", new Error("<".repeat(10_000)));
+    const { start, entered, finish, messages, completion } = heldJob(t, "", new Error("<".repeat(30_000)));
     const launch = start("broken");
     await entered;
     t.mock.timers.tick(500);
@@ -465,7 +461,6 @@ describe("background bash", { timeout: 12000 }, () => {
     const { id } = await launch;
     await completion;
     const notice = String(messages[0]![0].content);
-    assert.ok(Buffer.byteLength(notice) <= 20 * 1024);
     assert.ok(notice.startsWith(`<background-result id="${id}">`));
     assert.match(notice, /Full output: .*\n\[Job details truncated\]\n<\/background-result>$/);
   });
@@ -519,8 +514,7 @@ describe("background bash", { timeout: 12000 }, () => {
     assert.deepEqual(await readFile(path), Buffer.concat(chunks));
     const notice = String(messages[0]![0].content);
     assert.match(notice, /of line 1 \(line is 2\.0MB\)\. Full output:/);
-    assert.equal(Buffer.byteLength(notice), 20 * 1024);
-    assert.ok(notice.includes("`".repeat(100) + "\n\n[Showing last "));
+    assert.ok(notice.includes("`".repeat(BASH_MAX_BYTES) + "\n\n[Showing last "));
   });
 
   it("returns fast success inline without registering a follow-up", async (t) => {
@@ -608,7 +602,7 @@ describe("background bash", { timeout: 12000 }, () => {
     });
     await assert.rejects(start("verbose", undefined, turn.signal), (error: Error) => {
       assert.match(error.message, /^中+end\n\nCommand aborted$/);
-      assert.ok(Buffer.byteLength(error.message) <= 20 * 1024);
+      assert.ok(Buffer.byteLength(error.message.split("\n\n")[0]!) <= BASH_MAX_BYTES);
       return true;
     });
     assert.deepEqual(messages, []);
@@ -640,6 +634,7 @@ describe("background bash", { timeout: 12000 }, () => {
 
   for (const [label, raw, expected] of [
     ["silent", "", "Background command aborted"],
+    ["exact-limit", "x".repeat(BASH_MAX_BYTES), "x".repeat(BASH_MAX_BYTES) + "\n\nBackground command aborted"],
     ["filtered", "\x1b[32m已有输出\x1b[0m\x07", "已有输出\n\nBackground command aborted"],
     ["line-limited", "old\n".repeat(500) + "x\n".repeat(2000), "x\n".repeat(2000) + "\nBackground command aborted"],
   ] as const) {
