@@ -1,8 +1,5 @@
-import { randomBytes } from "node:crypto";
 import { addAbortListener } from "node:events";
 import { open, unlink, type FileHandle } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { Readable } from "node:stream";
 import { finished } from "node:stream/promises";
 import {
@@ -14,12 +11,13 @@ import {
   type TruncationResult,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { BASH_MAX_BYTES, bashTail, previewFooter } from "./bash-output.ts";
-import { abortedText, BACKGROUND_NOTICE, BACKGROUND_STATE, filterOutput, type BackgroundState } from "./background-context.ts";
+import { abortedText, BASH_MAX_BYTES, bashLogPath, bashResultText, bashTail, cleanTerminalText, previewFooter } from "./bash-output.ts";
+import { BACKGROUND_NOTICE, BACKGROUND_STATE, readReceipt, type BackgroundState } from "./background-context.ts";
+import { BackgroundJobIds, JOB_ID_PATTERN } from "./background-id.ts";
 import { isValidTimeoutSeconds } from "./config.ts";
 
 export const backgroundOutputSchema = Type.Object({
-  job_id: Type.String({ description: "Running background job, not a completed command" }),
+  job_id: Type.String({ pattern: JOB_ID_PATTERN, description: "Running background job, not a completed command" }),
   full_output_path: Type.String(),
   output: Type.String(),
   truncated: Type.Literal(false),
@@ -28,6 +26,7 @@ export const backgroundOutputSchema = Type.Object({
 });
 
 const STARTUP_WINDOW_MS = 500;
+const RECEIPT_TIMEOUT_MS = 5000;
 
 type Run = (signal: AbortSignal, onData: (data: Buffer) => void) => Promise<AgentToolResult<BashToolDetails | undefined>>;
 
@@ -38,6 +37,7 @@ interface Job {
   fullOutputPath: string;
   cancel: () => void;
   done: Promise<JobResult>;
+  launch?: { receipt: string; decide: (accepted: boolean) => void };
 }
 
 // A launch can be cancelled before the log has drained. Keep a bounded copy of
@@ -45,6 +45,10 @@ interface Job {
 class OutputTail {
   private readonly bytes = Buffer.alloc(BASH_MAX_BYTES + 4); // allow for a split UTF-8 character
   private size = 0;
+
+  get byteLength() {
+    return this.size;
+  }
 
   append(data: Buffer) {
     const capacity = this.bytes.length;
@@ -60,7 +64,7 @@ class OutputTail {
       ? this.bytes.subarray(0, this.size)
       : Buffer.concat([this.bytes.subarray(offset), this.bytes.subarray(0, offset)]);
     const tail = bashTail(bytes.toString("utf8"));
-    const content = filterOutput(tail.content);
+    const content = cleanTerminalText(tail.content);
     return { ...tail, content, totalBytes: this.size, outputBytes: Buffer.byteLength(content) };
   }
 }
@@ -68,7 +72,7 @@ class OutputTail {
 interface JobResult {
   aborted?: boolean;
   exitCode?: number;
-  status: string;
+  error?: string;
   tail: TruncationResult;
   lineSize?: string;
   isError: boolean;
@@ -80,10 +84,11 @@ function escapeXml(text: string): string {
   return text.replace(/[&<>]/g, (char) => XML_ENTITIES.get(char)!);
 }
 
+type Footer = (visible: TruncationResult, lineSize?: string) => string;
+
 // XML expansion can force another cut even when the raw log fit in 20 KiB.
 // Prefer complete lines. If only blank lines would remain, keep part of the long line too.
-function fitEscapedTail(result: JobResult, location: string, budget: number): string | undefined {
-  const { tail } = result;
+function fitEscapedTail(tail: TruncationResult, lineSize: string | undefined, formatFooter: Footer, budget: number) {
   const lines = tail.content.split("\n", tail.outputLines);
   const visible = { ...tail, truncatedBy: "bytes" as const, lastLinePartial: false };
   let footer = "";
@@ -94,12 +99,12 @@ function fitEscapedTail(result: JobResult, location: string, budget: number): st
     const encoded = escapeXml(line);
     const partial = i === 0 && tail.lastLinePartial;
     visible.outputLines = lines.length - i;
-    const next = previewFooter(visible, location);
+    const next = formatFooter(visible);
     const bytes = used + Buffer.byteLength(encoded) + (footer ? 1 : 0);
     if (partial || bytes + Buffer.byteLength(next) > budget) {
       if (onlyBlank && (!footer || line.trim())) {
-        const size = partial ? result.lineSize : formatSize(Buffer.byteLength(line));
-        const clipped = fitPartialLine(lines.slice(i).join("\n"), visible, location, size, budget);
+        const size = partial ? lineSize : formatSize(Buffer.byteLength(line));
+        const clipped = fitPartialLine(lines.slice(i).join("\n"), visible, formatFooter, size, budget);
         if (clipped) return clipped;
       }
       return footer ? escapeXml(lines.slice(i + 1).join("\n")) + footer : undefined;
@@ -111,47 +116,43 @@ function fitEscapedTail(result: JobResult, location: string, budget: number): st
   return footer ? escapeXml(lines.join("\n")) + footer : undefined;
 }
 
-function fitPartialLine(raw: string, tail: TruncationResult, location: string, size: string | undefined, budget: number) {
+function fitPartialLine(raw: string, tail: TruncationResult, formatFooter: Footer, size: string | undefined, budget: number) {
   const visible = { ...tail, lastLinePartial: true, outputBytes: Buffer.byteLength(raw) };
-  // Only the displayed byte count changes width as we trim. Count the unescaped
-  // bytes for the label, but charge each whole code point at its escaped cost.
-  const space = budget - Buffer.byteLength(previewFooter(visible, location, size)) + formatSize(visible.outputBytes).length;
+  // Count unescaped bytes for the label, but charge the actual XML and footer.
   let bytes = Buffer.byteLength(escapeXml(raw));
   let offset = 0;
   for (const char of raw) {
-    if (bytes <= space && bytes + formatSize(visible.outputBytes).length <= space) break;
+    if (bytes <= budget && bytes + Buffer.byteLength(formatFooter(visible, size)) <= budget) break;
     if (char === "\n") return; // The caller can still show the complete blank lines.
     bytes -= Buffer.byteLength(XML_ENTITIES.get(char) ?? char);
     visible.outputBytes -= Buffer.byteLength(char);
     offset += char.length;
   }
   if (offset === raw.length) return;
-  return escapeXml(raw.slice(offset)) + previewFooter(visible, location, size);
+  return escapeXml(raw.slice(offset)) + formatFooter(visible, size);
 }
 
-function completionMessage(id: string, command: string, path: string, result: JobResult): string {
+function completionMessage(id: string, path: string, result: JobResult) {
   const exit = result.exitCode === undefined ? "" : ` exit_code="${result.exitCode}"`;
   const open = `<background-result id="${id}"${exit}>\n`;
   const close = "\n</background-result>";
-  const commandLine = open + escapeXml(`Command: ${command}\n`);
-  const location = escapeXml(`Full output: ${path}`);
-  const header = commandLine + location + "\n";
-  const status = escapeXml(result.status) + "\n\n";
-  const { tail } = result;
-  const output = escapeXml(tail.content || "(no output)");
-  if (!tail.truncated && Buffer.byteLength(header + status + output + close) <= BASH_MAX_BYTES) {
-    return header + status + output + close;
-  }
 
-  // A truncated result carries the path once, in the same footer as foreground Bash.
-  const prefix = commandLine + status;
-  const budget = BASH_MAX_BYTES - Buffer.byteLength(prefix + close);
-  const footer = previewFooter(tail, location, result.lineSize);
-  if (tail.truncated && Buffer.byteLength(output + footer) <= budget) return prefix + output + footer + close;
-  const clipped = fitEscapedTail(result, location, budget);
-  if (clipped) return prefix + clipped + close;
+  const { tail, lineSize } = result;
+  const status = cleanTerminalText(result.error ?? "") || (result.isError && !result.exitCode ? "failed" : undefined);
+  const output = escapeXml(tail.content || (status ? "" : "(no output)"));
+  const suffix = status ? (output ? "\n\n" : "") + escapeXml(status) + close : close;
+  const budget = BASH_MAX_BYTES - Buffer.byteLength(open + suffix);
+  if (!tail.truncated && Buffer.byteLength(output) <= budget) return open + output + suffix;
+
+  const location = escapeXml(`Full output: ${path}`);
+  const formatFooter: Footer = (visible, size) => previewFooter(visible, location, size);
+  const footer = formatFooter(tail, lineSize);
+  if (tail.truncated && Buffer.byteLength(output + footer) <= budget) return open + output + footer + suffix;
+  const clipped = fitEscapedTail(tail, lineSize, formatFooter, budget);
+  if (clipped) return open + clipped + suffix;
 
   // A custom operation's exception can itself exceed the entire message budget.
+  const header = open + location + "\n";
   const note = "[Job details truncated]" + close;
   return (Buffer.byteLength(header + note) <= BASH_MAX_BYTES ? header : open) + note;
 }
@@ -168,7 +169,7 @@ async function runToLog(file: FileHandle, controller: AbortController, run: Run,
     writeError = error;
     controller.abort();
   });
-  let status: string;
+  let error: string | undefined;
   let exitCode: number | undefined;
   let isError = true;
   let aborted = false;
@@ -195,11 +196,9 @@ async function runToLog(file: FileHandle, controller: AbortController, run: Run,
     const code = value && typeof value === "object" && "exit_code" in value ? value.exit_code : undefined;
     if (typeof code === "number") exitCode = code;
     isError = result.isError === true || (exitCode !== undefined && exitCode !== 0);
-    status = isError ? "failed" : "completed";
-    if (exitCode !== undefined) status += ` (exit code ${exitCode})`;
-  } catch (error) {
-    aborted = error instanceof Error && error.message === "Command aborted";
-    status = `failed: ${error instanceof Error ? error.message : String(error)}`;
+  } catch (err) {
+    aborted = err instanceof Error && err.message === "Command aborted";
+    error = err instanceof Error ? err.message : String(err);
   } finally {
     // A stop while flushing must not turn an already finished command into an abort.
     aborted ||= controller.signal.aborted;
@@ -211,23 +210,74 @@ async function runToLog(file: FileHandle, controller: AbortController, run: Run,
     if (pending) lineSizes[lines++ % DEFAULT_MAX_LINES] = pending;
     const tail = { ...output.snapshot(), totalLines: lines };
     const lineSize = tail.lastLinePartial ? formatSize(lineSizes[(lines - tail.outputLines) % DEFAULT_MAX_LINES]!) : undefined;
-    return { aborted, exitCode, isError, tail, lineSize, status };
+    return { aborted, exitCode, isError, tail, lineSize, error };
   } finally {
     stream.destroy();
   }
 }
 
-type BackgroundAPI = Pick<ExtensionAPI, "sendMessage"> & Partial<Pick<ExtensionAPI, "appendEntry">>;
+// Save only changed, bounded snapshots. No nested tool calls or extra shell processes.
+function watchOutput(preview: OutputTail, save: (output: string) => void) {
+  let remaining = 128 * 1024;
+  let delay = 5000;
+  let previous = "";
+  let bytes = 0;
+  let timer: NodeJS.Timeout | undefined;
+
+  function checkpoint() {
+    if (bytes !== preview.byteLength) {
+      bytes = preview.byteLength;
+      const output = preview.snapshot().content;
+      if (output && output !== previous) {
+        const cost = Buffer.byteLength(JSON.stringify(output)) + 256;
+        if (cost > remaining) return;
+        remaining -= cost;
+        previous = output;
+        save(output);
+      }
+    }
+    timer = setTimeout(checkpoint, delay).unref();
+    delay = Math.min(delay * 2, 60_000);
+  }
+
+  checkpoint();
+  return () => clearTimeout(timer);
+}
+
+type BackgroundAPI = Pick<ExtensionAPI, "sendMessage"> & Partial<Pick<ExtensionAPI, "appendEntry" | "on">>;
 
 /** One registry per extension session, shared across /timeout tool re-registrations. */
 export class BackgroundJobs {
   private readonly jobs = new Map<string, Job>();
   private readonly stopping = new Map<string, Job>();
   private readonly pi?: BackgroundAPI;
+  private readonly ids: BackgroundJobIds;
   private closed = false;
 
-  constructor(pi?: BackgroundAPI) {
+  constructor(pi?: BackgroundAPI, ids = new BackgroundJobIds()) {
     this.pi = pi;
+    this.ids = ids;
+    // Only the real launch goes through Pi. Do not publish a job whose receipt was suppressed.
+    pi?.on?.("tool_execution_end", (event) => {
+      if (event.toolName === "bash") this.observeLaunch(event.toolCallId, event.result, event.isError);
+    });
+  }
+
+  private discardLaunch(id: string) {
+    this.jobs.delete(id);
+    this.ids.releaseUnpublished(id);
+  }
+
+  // Pi drops structuredContent when another extension replaces only content.
+  // A redacted launch must not be undone by our later context projection.
+  observeLaunch(callId: string, result: AgentToolResult<unknown>, isError: boolean) {
+    for (const job of this.jobs.values()) {
+      if (job.toolCallId !== callId || !job.launch) continue;
+      const receipt = isError ? undefined : readReceipt(callId, result);
+      const value = result.structuredContent;
+      const intact = value !== null && typeof value === "object" && "job_id" in value && value.job_id === job.id;
+      job.launch.decide(receipt?.id === job.id && (intact || receipt.text === job.launch.receipt));
+    }
   }
 
   isActive(id: string, toolCallId: string) {
@@ -252,13 +302,16 @@ export class BackgroundJobs {
       throw new Error("Invalid timeout: expected a positive number of seconds within Pi's timeout limit");
     }
     // Match Pi's output-files helper, but create the log before returning even for quiet commands.
-    const id = randomBytes(8).toString("hex");
-    const fullOutputPath = join(tmpdir(), `pi-bash-${id}.log`);
+    const fullOutputPath = bashLogPath();
     const file = await open(fullOutputPath, "wx+", 0o600);
-    if (this.closed || signal?.aborted) {
+    let id: string;
+    try {
+      if (this.closed || signal?.aborted) throw new Error("Operation aborted");
+      id = this.ids.reserve();
+    } catch (error) {
       await file.close();
       await unlink(fullOutputPath);
-      throw new Error("Operation aborted");
+      throw error;
     }
 
     const controller = new AbortController();
@@ -296,10 +349,10 @@ export class BackgroundJobs {
         }
       })
       .catch((error: unknown): JobResult => ({
-        status: `Could not capture command output: ${String(error)}`,
+        error: `Could not capture command output: ${String(error)}`,
         aborted: cancelled, tail: preview.snapshot(), isError: true,
       }));
-    const job = { id, toolCallId: input.toolCallId, command, fullOutputPath, cancel, done };
+    const job: Job = { id, toolCallId: input.toolCallId, command, fullOutputPath, cancel, done };
     this.jobs.set(id, job);
 
     // Commit to one delivery path without another await. Cancellation wins until
@@ -309,15 +362,15 @@ export class BackgroundJobs {
     listener?.[Symbol.dispose]();
     if (cancelled) {
       // Reject immediately, but let shutdown() wait for process and log cleanup.
-      void done.then(() => this.jobs.delete(id));
+      void done.then(() => this.discardLaunch(id));
       throw new Error(executing ? abortedText(preview.snapshot().content, "Command aborted") : "Operation aborted");
     }
     const wallTime = Math.round((performance.now() - started) / 100) / 10;
     if (inline) {
-      this.jobs.delete(id);
+      this.discardLaunch(id);
       const { tail } = inline;
       const footer = tail.truncated ? previewFooter(tail, `Full output: ${fullOutputPath}`, inline.lineSize) : "";
-      const text = `${inline.status}\n\n${tail.content || "(no output)"}${footer}`;
+      const text = bashResultText(tail.content + footer, inline.exitCode, inline.error);
       return {
         content: [{ type: "text" as const, text }],
         details: { fullOutputPath },
@@ -330,42 +383,13 @@ export class BackgroundJobs {
     }
 
     handedOff = true;
-    // Only this continuation commits a final result. stop() takes away the
-    // right to notify, but still waits for this job's normal cleanup.
-    void done
-      .then((result) => {
-        const notify = this.jobs.delete(id);
-        if (result.aborted) {
-          this.record(job, { kind: "aborted", output: result.tail.content });
-          return;
-        }
-        const content = completionMessage(id, command, fullOutputPath, result);
-        // sendMessage can queue a notification that never reaches the session.
-        this.record(job, { kind: "completed", content, isError: result.isError });
-        if (!notify) return;
-        this.pi?.sendMessage(
-          {
-            customType: BACKGROUND_NOTICE,
-            content,
-            display: false,
-            details: { jobId: id, toolCallId: job.toolCallId, fullOutputPath },
-          },
-          { triggerTurn: true, deliverAs: "steer" },
-        );
-      })
-      .catch((error: unknown) => {
-        // A disposed Pi runtime can reject delivery after the tool call has already returned.
-        console.warn(`Could not deliver background bash result ${id}: ${String(error)}`);
-      });
-
-    // A crash may leave only the launch and this filtered snapshot on disk.
-    const partial = preview.snapshot().content;
-    if (partial) this.record(job, { kind: "preview", output: partial });
+    this.ids.remember(id);
     const output = [
       `Started background bash job ${id}${input.timeout === undefined ? "" : ` (timeout ${input.timeout}s)`}.`,
       `Full output: ${fullOutputPath}`,
       "Continue independent work or end your turn. You will be resumed automatically with the output when the command finishes.",
     ].join("\n");
+    this.track(job, preview, output);
     return {
       content: [{ type: "text" as const, text: output }],
       details: { jobId: id, fullOutputPath },
@@ -380,9 +404,57 @@ export class BackgroundJobs {
     };
   }
 
+  private track(job: Job, preview: OutputTail, receipt: string) {
+    const { id, fullOutputPath } = job;
+    let stopCheckpoints: (() => void) | undefined;
+    const launched = new Promise<boolean>((resolve) => {
+      const decide = (accepted: boolean) => {
+        job.launch = undefined;
+        if (!accepted) this.record(job, { kind: "withheld" });
+        else if (job.toolCallId && this.pi?.appendEntry) {
+          stopCheckpoints = watchOutput(preview, (output) => this.record(job, { kind: "preview", output }));
+        }
+        resolve(accepted);
+      };
+      if (this.pi?.on && job.toolCallId) job.launch = { receipt, decide };
+      else decide(true);
+    });
+
+    job.done = job.done.then(async (result) => {
+      // The process may finish before Pi delivers the original tool_execution_end.
+      const expiry = job.launch && setTimeout(() => job.launch?.decide(false), RECEIPT_TIMEOUT_MS).unref();
+      const accepted = await launched;
+      clearTimeout(expiry);
+      stopCheckpoints?.();
+      const notify = this.jobs.delete(id);
+      if (!accepted) return result;
+      if (result.aborted) {
+        this.record(job, { kind: "aborted", output: result.tail.content });
+        return result;
+      }
+      const content = completionMessage(id, fullOutputPath, result);
+      this.record(job, { kind: "completed", content, isError: result.isError });
+      if (notify) {
+        try {
+          this.pi?.sendMessage(
+            { customType: BACKGROUND_NOTICE, content, display: false, details: { jobId: id, toolCallId: job.toolCallId, fullOutputPath } },
+            { triggerTurn: true, deliverAs: "steer" },
+          );
+        } catch {
+          console.warn(`Could not deliver background bash result ${id}.`);
+        }
+      }
+      return result;
+    });
+  }
+
   list(): string {
     if (!this.jobs.size) return "No running background bash jobs.";
-    const rows = Array.from(this.jobs.values(), (job) => `${job.id}: ${job.command}\n${job.fullOutputPath}`);
+    const rows = Array.from(this.jobs.values(), (job) => {
+      // /bg can expose a handle even before the startup window ends.
+      this.ids.remember(job.id);
+      return `${job.id}: ${job.command}\n${job.fullOutputPath}`;
+    });
     return `${rows.join("\n")}\nStop a job with /bg stop <id>.`;
   }
 
@@ -392,6 +464,8 @@ export class BackgroundJobs {
     // Don't wake the agent for an intentional stop or after switching sessions.
     this.jobs.delete(id);
     this.stopping.set(id, job);
+    // A shutdown can prevent tool_execution_end from ever arriving.
+    job.launch?.decide(false);
     job.cancel();
     await job.done;
     this.stopping.delete(id);

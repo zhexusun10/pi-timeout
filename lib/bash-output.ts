@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import {
   type AgentToolResult,
   type BashToolDetails,
@@ -11,6 +12,21 @@ import {
 } from "@earendil-works/pi-coding-agent";
 
 export const BASH_MAX_BYTES = 20 * 1024;
+
+export function bashLogPath() {
+  return join(tmpdir(), `pi-bash-${randomBytes(8).toString("hex")}.log`);
+}
+
+export function cleanTerminalText(text: string) {
+  return stripVTControlCharacters(text).replace(/[\x00-\x08\x0b-\x1f]/g, "");
+}
+
+export function abortedText(output: string, status = "Background command aborted") {
+  const suffix = "\n\n" + status;
+  const tail = truncateTail(output, { maxBytes: BASH_MAX_BYTES - Buffer.byteLength(suffix) });
+  const text = cleanTerminalText(tail.content).replace(/\n+$/, "");
+  return text ? text + suffix : status;
+}
 
 // Keep Pi's line limit and UTF-8 handling. Only the byte budget changes.
 export function bashTail(text: string, previous?: TruncationResult): TruncationResult {
@@ -29,6 +45,13 @@ type Update = (result: Result) => void;
 function exceedsLimit(text: string, details?: BashToolDetails) {
   // Pi's preview can already be line-limited even when its structured output is complete.
   return details?.truncation?.truncated === true || Buffer.byteLength(text) > BASH_MAX_BYTES;
+}
+
+// Match Pi when rebuilding a result from captured output rather than its native text.
+export function bashResultText(output: string, exitCode: unknown, error?: string) {
+  if (error !== undefined) return output ? `${output}\n\n${error}` : error;
+  const text = output || "(no output)";
+  return typeof exitCode === "number" && exitCode !== 0 ? `${text}\n\nCommand exited with code ${exitCode}` : text;
 }
 
 // Match Pi's Bash footer using the range actually retained, not the pre-clipping snapshot.
@@ -65,7 +88,7 @@ async function clippedOutput(output: string, original?: BashToolDetails, nativeT
   // Pi already saves output above its own limit. Only fill the gap between
   // the two byte limits, never write a second log from a partial snapshot.
   if (!original?.truncation?.truncated && !fullOutputPath && !fullOutputError) {
-    const path = join(tmpdir(), `pi-bash-${randomBytes(8).toString("hex")}.log`);
+    const path = bashLogPath();
     try {
       await writeFile(path, output, { flag: "wx", mode: 0o600 });
       fullOutputPath = path;
@@ -111,10 +134,9 @@ export async function runForeground(run: (update: Update) => Promise<Result>, on
   const { text, truncation, fullOutputPath, fullOutputError } = await clippedOutput(
     output, result.details, block?.type === "text" ? block.text : undefined,
   );
-  const status = value.exit_code ? `\n\nCommand exited with code ${value.exit_code}` : "";
   return {
     ...result,
-    content: [{ type: "text", text: text + status }],
+    content: [{ type: "text", text: bashResultText(text, value.exit_code) }],
     details: { ...result.details, truncation, fullOutputPath, fullOutputError },
     structuredContent: {
       ...value, output: truncation.content, truncated: true,

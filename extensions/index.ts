@@ -1,5 +1,6 @@
 import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { BackgroundJobs } from "../lib/background.ts";
+import { BackgroundJobIds } from "../lib/background-id.ts";
 import { BackgroundContext } from "../lib/background-context.ts";
 import { createDefaultTimeoutBashToolDefinition } from "../lib/bash-timeout.ts";
 import { readTimeoutSettings, writeTimeoutSettings } from "../lib/config.ts";
@@ -7,36 +8,46 @@ import { applyBackground, registerTimeoutCommand, type TimeoutCommandController 
 
 const BACKGROUND_ENTRY = "pi-timeout:background";
 
-function getRecordedBackgroundEnabled(entries: SessionEntry[]): boolean | undefined {
+function sessionBackgroundPreference(pi: ExtensionAPI, entries: SessionEntry[], fallback: boolean): boolean {
+  let fromDeclaration: boolean | undefined;
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i]!;
     if (entry.type === "custom" && entry.customType === BACKGROUND_ENTRY && typeof entry.data === "boolean") {
       return entry.data;
     }
-    // Sessions predating the switch already record the bash declaration Pi sent to the model.
-    if (entry.type !== "message" && entry.type !== "compaction") continue;
+    if (fromDeclaration !== undefined || (entry.type !== "message" && entry.type !== "compaction")) continue;
     const message = entry.type === "message" ? entry.message : entry.systemMessage;
     if (message?.role !== "system") continue;
     const bash = message.toolsAdded?.find((tool) => tool.name === "bash");
     const properties = (bash?.parameters as { properties?: object } | undefined)?.properties;
-    if (properties) return Object.hasOwn(properties, "background");
+    if (properties) fromDeclaration = Object.hasOwn(properties, "background");
   }
-  return undefined;
+  // Migrate legacy declarations once, before a temporary codemode override
+  // can become the latest declaration in the session.
+  const enabled = fromDeclaration ?? fallback;
+  pi.appendEntry(BACKGROUND_ENTRY, enabled);
+  return enabled;
 }
 
 export default function piTimeout(pi: ExtensionAPI): void {
-  let { defaultTimeoutSeconds, backgroundEnabled } = readTimeoutSettings();
+  let { defaultTimeoutSeconds, backgroundEnabled: sessionBackground } = readTimeoutSettings();
   let currentCwd = process.cwd();
-  const backgroundJobs = new BackgroundJobs(pi);
-  const backgroundContext = new BackgroundContext();
+  const jobIds = new BackgroundJobIds();
+  const backgroundJobs = new BackgroundJobs(pi, jobIds);
+  const backgroundContext = new BackgroundContext(jobIds);
 
+  // Pi binds getActiveTools only after loading extension factories.
+  let sessionReady = false;
+  const canStartBackground = () => sessionBackground && (!sessionReady || !pi.getActiveTools().includes("codemode"));
+  let declaredBackground = sessionBackground;
   const registerBash = (): void => {
+    declaredBackground = canStartBackground();
     pi.registerTool(
       createDefaultTimeoutBashToolDefinition({
         cwd: currentCwd,
         backgroundJobs,
         getDefaultTimeoutSeconds: () => defaultTimeoutSeconds,
-        backgroundEnabled,
+        backgroundEnabled: canStartBackground,
       }),
     );
   };
@@ -60,13 +71,16 @@ export default function piTimeout(pi: ExtensionAPI): void {
     const settings = readTimeoutSettings();
     const branch = ctx.sessionManager.getBranch();
     backgroundContext.restore(branch);
-    const recorded = getRecordedBackgroundEnabled(branch);
     currentCwd = ctx.cwd;
     defaultTimeoutSeconds = settings.defaultTimeoutSeconds;
-    backgroundEnabled = recorded ?? settings.backgroundEnabled;
+    sessionBackground = sessionBackgroundPreference(pi, branch, settings.backgroundEnabled);
+    sessionReady = true;
     registerBash();
-    // A non-model entry fixes the choice even if /reload happens before the first turn.
-    if (recorded === undefined) pi.appendEntry(BACKGROUND_ENTRY, backgroundEnabled);
+  });
+
+  // Pi snapshots the direct tool when wrapping it. Refresh only when its shape changes.
+  pi.on("before_agent_start", () => {
+    if (canStartBackground() !== declaredBackground) registerBash();
   });
 
   pi.on("session_tree", (_event, ctx) => backgroundContext.restore(ctx.sessionManager.getBranch()));
@@ -86,7 +100,7 @@ export default function piTimeout(pi: ExtensionAPI): void {
     handler: async (args, ctx) => {
       const input = args.trim().toLowerCase();
       if (!input) {
-        const current = backgroundEnabled ? "on" : "off";
+        const current = canStartBackground() ? "on" : "off";
         const next = controller.getBackgroundDefault() ? "on" : "off";
         const status = `Background jobs: ${current} (this session), ${next} (new sessions)`;
         return ctx.ui.notify(`${status}\n${backgroundJobs.list()}`, "info");

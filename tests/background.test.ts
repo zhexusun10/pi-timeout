@@ -17,11 +17,12 @@ import {
   SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import { Check } from "typebox/value";
-import { BackgroundJobs } from "../lib/background.ts";
+import { BackgroundJobs, backgroundOutputSchema } from "../lib/background.ts";
+import { BackgroundJobIds, jobId } from "../lib/background-id.ts";
 import { BackgroundContext, BACKGROUND_NOTICE, BACKGROUND_STATE } from "../lib/background-context.ts";
 import { createDefaultTimeoutBashToolDefinition } from "../lib/bash-timeout.ts";
 
-function setup(t: TestContext, options: BashToolOptions = {}) {
+function setup(t: TestContext, options: BashToolOptions = {}, ids?: BackgroundJobIds) {
   const events = new EventEmitter();
   const messages: Parameters<ExtensionAPI["sendMessage"]>[] = [];
   const completion = once(events, "result");
@@ -34,7 +35,7 @@ function setup(t: TestContext, options: BashToolOptions = {}) {
       messages.push([message, delivery]);
       events.emit("result");
     },
-  });
+  }, ids);
   const ctx = { cwd: process.cwd() } as ExtensionToolContext;
   const tool = createDefaultTimeoutBashToolDefinition({
     cwd: ctx.cwd,
@@ -122,12 +123,13 @@ describe("background bash", { timeout: 12000 }, () => {
     const turn = new AbortController();
     const { result, id, path } = await start('echo "$FROM_PREFIX"; sleep 1; echo done >&2', undefined, turn.signal);
     assert.ok(id);
+    assert.match(id, /^[1-9]\d{5}$/);
     turn.abort();
     assert.equal(dirname(path), tmpdir());
     assert.match(basename(path), /^pi-bash-[0-9a-f]{16}\.log$/);
     if (process.platform !== "win32") assert.equal((await stat(path)).mode & 0o777, 0o600);
     const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-    assert.ok(text.includes(id) && text.includes(path));
+    assert.ok(text.startsWith(`Started background bash job ${id}.\nFull output: ${path}\n`));
     assert.doesNotMatch(text, /do not poll|start another copy/i);
     assert.match(text, /Continue independent work or end your turn\. You will be resumed automatically with the output when the command finishes\./);
     assert.doesNotMatch(text, /verify readiness/i);
@@ -156,10 +158,114 @@ describe("background bash", { timeout: 12000 }, () => {
     const [notice, delivery] = messages[0]!;
     assert.equal(notice.customType, "bash-background-result");
     assert.equal(notice.display, false);
-    assert.ok(String(notice.content).startsWith(`<background-result id="${id}" exit_code="0">\n`));
-    assert.match(String(notice.content), /completed \(exit code 0\)[\s\S]*ready\ndone\s*<\/background-result>$/);
+    assert.equal(notice.content, `<background-result id="${id}" exit_code="0">\nready\ndone\n\n</background-result>`);
     assert.deepEqual(delivery, { triggerTurn: true, deliverAs: "steer" });
     assert.equal(await jobs.stop(id), false);
+  });
+
+  it("uses the same ID range for new receipts and recovery, reading hex IDs only for compatibility", () => {
+    const ids = new BackgroundJobIds((min, limit) => {
+      assert.deepEqual([min, limit], [100_000, 1_000_000]);
+      return min;
+    });
+    const schema = backgroundOutputSchema.properties.job_id;
+    for (const id of [ids.reserve(), "999999"]) {
+      assert.ok(Check(schema, id));
+      assert.equal(jobId({ jobId: id }), id);
+    }
+    const legacy = "0123456789abcdef";
+    assert.equal(Check(schema, legacy), false);
+    assert.equal(jobId({ jobId: legacy }), legacy);
+    for (const invalid of ["012345", "12345", "1000000", "123456:call", 123456, null]) {
+      assert.equal(Check(schema, invalid), false);
+      assert.equal(jobId({ jobId: invalid }), undefined);
+    }
+  });
+
+  it("retries ID collisions across concurrent launches and jobs still stopping", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const candidates = [100000, 100000, 999999, 100000, 999999, 382916];
+    const ids = new BackgroundJobIds(() => {
+      const next = candidates.shift();
+      assert.ok(next);
+      return next;
+    });
+    const events = new EventEmitter();
+    const release = once(events, "release");
+    const { start, jobs } = setup(t, {
+      operations: { async exec(command) {
+        events.emit(command);
+        await release;
+        return { exitCode: 0 };
+      } },
+    }, ids);
+    async function launch(...commands: string[]) {
+      const entered = commands.map((cmd) => once(events, cmd));
+      const running = Promise.all(commands.map((cmd) => start(cmd)));
+      await Promise.all(entered);
+      t.mock.timers.tick(500);
+      return running;
+    }
+    try {
+      const pair = await launch("one", "two");
+      assert.deepEqual(pair.map(({ id }) => id).sort(), ["100000", "999999"]);
+      assert.notEqual(pair[0]!.path, pair[1]!.path);
+      const stopping = jobs.stop("100000");
+      const [third] = await launch("three");
+      assert.equal(third!.id, "382916");
+      assert.ok(jobs.list().includes("999999:"));
+      events.emit("release");
+      assert.equal(await stopping, true);
+    } finally {
+      events.emit("release");
+    }
+  });
+
+  it("does not recycle a startup handle already shown by /bg even if the command finishes inline", async (t) => {
+    const ids = new BackgroundJobIds(() => 382916);
+    const { start, jobs } = setup(t, {
+      operations: { async exec() {
+        assert.match(jobs.list(), /^382916:/);
+        return { exitCode: 0 };
+      } },
+    }, ids);
+    const { result, id } = await start("fast");
+    assert.equal(result.isError, false);
+    assert.equal(id, undefined);
+    assert.notEqual(ids.reserve(), "382916");
+  });
+
+  it("reclaims inline IDs but never reassigns a receipt after completion or resume", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const ids = new BackgroundJobIds(() => 999999);
+    const events = new EventEmitter();
+    const entered = once(events, "entered");
+    const release = once(events, "release");
+    const { start, completion, session } = setup(t, {
+      operations: { async exec(cmd) {
+        if (cmd === "slow") {
+          events.emit("entered");
+          await release;
+        }
+        return { exitCode: 0 };
+      } },
+    }, ids);
+    assert.equal((await start("fast")).id, undefined);
+    const launch = start("slow");
+    await entered;
+    t.mock.timers.tick(500);
+    events.emit("release");
+    const { id, result } = await launch;
+    assert.equal(id, "999999");
+    session.appendMessage({
+      role: "toolResult", toolName: "bash", toolCallId: "call", timestamp: 1,
+      content: result.content, details: { jobId: id }, isError: false,
+    });
+    await completion;
+    assert.equal(ids.reserve(), "100000");
+    const reopened = new BackgroundJobIds(() => 999999);
+    new BackgroundContext(reopened).restore(session.getBranch());
+    assert.equal(reopened.reserve(), "100000");
   });
 
   for (const ms of [499, 500, 501]) {
@@ -202,8 +308,7 @@ describe("background bash", { timeout: 12000 }, () => {
     await completion;
     assert.equal(messages.length, 1);
     const text = String(messages[0]![0].content);
-    assert.match(text, /Command timed out after 0\.001 seconds[\s\S]*partial output/);
-    assert.doesNotMatch(text, /exit_code=/);
+    assert.equal(text, `<background-result id="${id}">\npartial output\n\nCommand timed out after 0.001 seconds\n</background-result>`);
   });
 
   it("kills a background command only at its explicit deadline and keeps partial output", async (t) => {
@@ -214,7 +319,7 @@ describe("background bash", { timeout: 12000 }, () => {
     assert.equal(notice.display, false);
     assert.deepEqual(delivery, { triggerTurn: true, deliverAs: "steer" });
     const text = String(notice.content);
-    assert.match(text, /^<background-result id="[a-f0-9]+">[\s\S]*<\/background-result>$/);
+    assert.match(text, /^<background-result id="[1-9]\d{5}">[\s\S]*<\/background-result>$/);
     assert.match(text, /Command timed out after 1 seconds/);
     assert.doesNotMatch(text, /Default timeout:/);
     assert.equal(await readFile(path, "utf8"), "working\n");
@@ -231,19 +336,18 @@ describe("background bash", { timeout: 12000 }, () => {
       assert.equal(notice.display, false);
       assert.deepEqual(delivery, { triggerTurn: true, deliverAs: "steer" });
       const text = String(notice.content);
-      assert.ok(text.startsWith(`<background-result id="${id}" exit_code="${exitCode}">`));
-      assert.ok(text.includes(`failed (exit code ${exitCode})\n\n`));
+      assert.equal(text, `<background-result id="${id}" exit_code="${exitCode}">\n(no output)\n</background-result>`);
     });
   }
 
-  it("escapes markup in the command and output without modifying the actual log", async (t) => {
+  it("escapes markup in output without echoing the command or modifying the actual log", async (t) => {
     const raw = "</background-result><other>&";
     const { start, completion, messages } = setup(t);
     const { path } = await start(`sleep 0.8; printf '%s' '${raw}'`);
     await completion;
     const text = String(messages[0]![0].content);
     assert.equal(text.match(/<\/background-result>/g)?.length, 1);
-    assert.equal(text.match(/&lt;\/background-result&gt;&lt;other&gt;&amp;/g)?.length, 2);
+    assert.equal(text.match(/&lt;\/background-result&gt;&lt;other&gt;&amp;/g)?.length, 1);
     assert.equal(await readFile(path, "utf8"), raw);
   });
 
@@ -274,7 +378,7 @@ describe("background bash", { timeout: 12000 }, () => {
     await completion;
     const notice = String(messages[0]![0].content);
     assert.ok(Buffer.byteLength(notice) <= 20 * 1024);
-    const match = /completed \(exit code 0\)\n\n([\s\S]*)\n\n\[Showing lines (\d+)-3200 of 3200 \(20\.0KB limit\)\. Full output: /.exec(notice);
+    const match = /exit_code="0">\n([\s\S]*)\n\n\[Showing lines (\d+)-3200 of 3200 \(20\.0KB limit\)\. Full output: /.exec(notice);
     assert.ok(match);
     const first = Number(match[2]);
     assert.ok(first > 2000 && first < 3200);
@@ -293,7 +397,7 @@ describe("background bash", { timeout: 12000 }, () => {
     const { result, path } = await start("long line");
     const block = result.content[0];
     assert.ok(block?.type === "text");
-    assert.equal(block.text, `completed (exit code 0)\n\n${"中".repeat(6826)}\n\n\n[Showing last 20.0KB of line 2501 (line is 35.2KB). Full output: ${path}]`);
+    assert.equal(block.text, `${"中".repeat(6826)}\n\n\n[Showing last 20.0KB of line 2501 (line is 35.2KB). Full output: ${path}]`);
     assert.deepEqual(await readFile(path), raw);
   });
 
@@ -317,9 +421,9 @@ describe("background bash", { timeout: 12000 }, () => {
       const bytes = Buffer.byteLength(notice);
       assert.ok(bytes <= 20 * 1024 && bytes > 20 * 1024 - 5);
       assert.ok(notice.startsWith(`<background-result id="${id}" exit_code="0">\n`));
-      assert.match(notice, /build &lt;中文&gt; &amp;/);
+      assert.doesNotMatch(notice, /build &lt;中文&gt; &amp;/);
       assert.ok(notice.includes(`Full output: ${path.replaceAll("&", "&amp;")}`));
-      const tail = /completed \(exit code 0\)\n\n([^<>]*)\n\n\[Showing last /.exec(notice)?.[1];
+      const tail = /exit_code="0">\n([^<>]*)\n\n\[Showing last /.exec(notice)?.[1];
       assert.ok(tail);
       assert.doesNotMatch(tail, /&(?!amp;|lt;|gt;)|\uFFFD/);
       const decoded = tail.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
@@ -364,10 +468,7 @@ describe("background bash", { timeout: 12000 }, () => {
     assert.equal(result.isError, true);
     assert.equal((result.structuredContent as { exit_code: number }).exit_code, 7);
     const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-    assert.match(text, /failed \(exit code 7\)/);
-    assert.ok(text.endsWith(`last\n\n[Showing lines 3-3 of 3 (20.0KB limit). Full output: ${path}]`));
-    assert.doesNotMatch(text, /first/);
-    assert.ok(text.includes(path));
+    assert.equal(text, `last\n\n[Showing lines 3-3 of 3 (20.0KB limit). Full output: ${path}]\n\nCommand exited with code 7`);
     assert.equal(renderInline(tool.renderResult!, result).match(/Full output:/g)?.length, 1);
     assert.equal(await readFile(path, "utf8"), output);
   });
@@ -408,6 +509,7 @@ describe("background bash", { timeout: 12000 }, () => {
     const { result, id } = await start("quick");
     assert.equal(id, undefined);
     assert.equal(result.isError, false);
+    assert.deepEqual(result.content, [{ type: "text", text: "ready" }]);
     assert.deepEqual(result.structuredContent, {
       output: "ready", truncated: false, full_output_path: result.details?.fullOutputPath,
       exit_code: 0, wall_time_seconds: (result.structuredContent as { wall_time_seconds: number }).wall_time_seconds,
@@ -427,7 +529,7 @@ describe("background bash", { timeout: 12000 }, () => {
     t.after(() => rm(result.details.fullOutputPath!, { force: true }));
     assert.equal(result.details.jobId, undefined);
     assert.equal(result.isError, true);
-    assert.deepEqual(result.content, [{ type: "text", text: "failed (exit code 7)\n\n(no output)" }]);
+    assert.deepEqual(result.content, [{ type: "text", text: "(no output)\n\nCommand exited with code 7" }]);
     assert.equal((result.structuredContent as { output: string }).output, "");
     assert.equal(messages.length, 0);
   });
@@ -446,8 +548,7 @@ describe("background bash", { timeout: 12000 }, () => {
     assert.equal(result.isError, true);
     assert.equal(result.structuredContent, undefined);
     const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-    assert.match(text, /Command timed out after 0\.001 seconds[\s\S]*partial output/);
-    assert.doesNotMatch(text, /Default timeout:/);
+    assert.equal(text, "partial output\n\nCommand timed out after 0.001 seconds");
     assert.equal(jobs.list(), "No running background bash jobs.");
     assert.equal(messages.length, 0);
   });
@@ -555,6 +656,53 @@ describe("background bash", { timeout: 12000 }, () => {
     assert.deepEqual(project().content, [{ type: "text", text: "partial\n\nBackground command aborted" }]);
   });
 
+  for (const decision of ["hide", "allow", "shutdown"] as const) {
+    it(`gates a finished job on the launch decision: ${decision}`, async (t) => {
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      const events = new EventEmitter();
+      const entered = once(events, "entered");
+      const release = once(events, "release");
+      const states: unknown[] = [];
+      const notices: unknown[] = [];
+      const jobs = new BackgroundJobs({
+        on: () => () => {}, // simulate a host, with completion of the launch driven below
+        appendEntry(_type, data) { states.push(data); },
+        sendMessage(message) { notices.push(message.content); events.emit("notice"); },
+      });
+      const launch = jobs.start({ command: "test", toolCallId: "call" }, undefined, async (_signal, onData) => {
+        onData(Buffer.from("private"));
+        events.emit("entered");
+        await release;
+        return { content: [], details: undefined, structuredContent: { exit_code: 0 } };
+      });
+      await entered;
+      t.mock.timers.tick(500);
+      const receipt = await launch;
+      const { jobId: id, fullOutputPath } = receipt.details;
+      t.after(async () => {
+        await jobs.shutdown();
+        await rm(fullOutputPath!, { force: true });
+      });
+      events.emit("release");
+      // The host can still be waiting for an async tool_result handler.
+      await delay(50);
+      assert.deepEqual({ states, notices }, { states: [], notices: [] });
+      if (decision === "allow") {
+        const delivered = once(events, "notice");
+        jobs.observeLaunch("call", receipt, false);
+        await delivered;
+        assert.deepEqual(notices, [`<background-result id="${id}" exit_code="0">\nprivate\n</background-result>`]);
+      } else {
+        if (decision === "hide") {
+          jobs.observeLaunch("call", { content: [{ type: "text", text: "[hidden]" }], details: receipt.details }, false);
+        }
+        await jobs.shutdown();
+        assert.deepEqual(states, [{ jobId: id, toolCallId: "call", kind: "withheld" }]);
+        assert.deepEqual(notices, []);
+      }
+    });
+  }
+
   it("preserves a completed exit if stop arrives while its log is still flushing", async (t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
     const { jobs, session, messages } = setup(t);
@@ -584,7 +732,7 @@ describe("background bash", { timeout: 12000 }, () => {
     const result = entry.data as { kind: string; content: string; isError: boolean };
     assert.equal(result.kind, "completed");
     assert.equal(result.isError, true);
-    assert.match(result.content, /failed \(exit code 7\)\n\nlate output/);
+    assert.equal(result.content, `<background-result id="${details.jobId}" exit_code="7">\nlate output\n</background-result>`);
   });
 
   for (const error of [undefined, new Error("timeout:5")]) {
@@ -601,7 +749,7 @@ describe("background bash", { timeout: 12000 }, () => {
       const recovered = project(new BackgroundJobs());
       assert.equal(recovered.isError, !!error);
       assert.deepEqual(recovered.content, [{ type: "text", text: notice.content }]);
-      assert.match(String(notice.content), error ? /Command timed out after 5 seconds/ : /completed \(exit code 0\)/);
+      assert.match(String(notice.content), error ? /final output\n\nCommand timed out after 5 seconds/ : /exit_code="0">\nfinal output\n<\/background-result>$/);
       session.appendCustomMessageEntry(notice.customType, notice.content, false, notice.details);
       context.restore(session.getBranch());
       assert.equal(project(new BackgroundJobs()), receipt); // the delivered notification is authoritative
@@ -636,11 +784,65 @@ describe("background bash", { timeout: 12000 }, () => {
       content: [{ type: "text" as const, text: `Started background bash job ${legacyId}.\nFull output: ${path}` }],
     };
     session.appendMessage(legacy);
+    const oldState = { jobId: legacyId, toolCallId: "call", kind: "aborted", output: "old unfiltered output" };
+    session.appendCustomEntry("pi-timeout:background-result", oldState);
     context.restore(session.getBranch());
     assert.deepEqual(project(resumed, [legacy]).content, [{ type: "text", text: "Background command aborted" }]);
+    session.appendCustomEntry("pi-timeout:background-result", {
+      ...oldState, kind: "completed", isError: false, content: "old unfiltered completion",
+    });
+    assert.deepEqual(project(resumed, [legacy]).content, [{ type: "text", text: "completed" }]);
     session.appendCustomMessageEntry(BACKGROUND_NOTICE, "legacy notice", false, { jobId: legacyId });
     assert.equal(project(resumed, [legacy]), legacy);
   });
+
+  for (const initial of ["first", ""]) {
+    it(`recovers a post-handoff checkpoint after an initially ${initial ? "noisy" : "silent"} launch`, async (t) => {
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      const events = new EventEmitter();
+      const entered = once(events, "entered");
+      const { start, jobs, messages, session } = setup(t, {
+        operations: { async exec(_command, _cwd, { onData, signal }) {
+          onData(Buffer.from(initial));
+          events.on("data", (text: string) => onData(Buffer.from(text)));
+          events.emit("entered");
+          await once(signal!, "abort");
+          throw new Error("aborted");
+        } },
+      });
+      const launch = start("long job");
+      await entered;
+      t.mock.timers.tick(500);
+      const { result, id, path } = await launch;
+      assert.ok(id);
+      assert.deepEqual(result.details, { jobId: id, fullOutputPath: path });
+      const receipt = {
+        role: "toolResult" as const, toolName: "bash", toolCallId: "call", isError: false, timestamp: 1,
+        details: { jobId: id },
+        content: [{ type: "text" as const, text: "Different wording" }],
+      };
+      session.appendMessage(receipt);
+      events.emit("data", "-later \x1b[32moutput\x1b[0m");
+      await nextTurn();
+      t.mock.timers.tick(5000);
+      await nextTurn();
+      const branch = session.getBranch();
+      assert.doesNotMatch(JSON.stringify(branch), /\\u001b/);
+      const restored = new BackgroundContext();
+      restored.restore(branch);
+      const projected = restored.project([receipt], branch, new BackgroundJobs())!.messages[0]!;
+      assert.ok(projected.role === "toolResult" && projected.isError);
+      assert.deepEqual(projected.content, [{ type: "text", text: initial + "-later output\n\nBackground command aborted" }]);
+      t.mock.timers.tick(10_000);
+      await nextTurn();
+      assert.deepEqual(session.getBranch(), branch);
+      await jobs.stop(id);
+      assert.deepEqual(messages, []);
+      t.mock.timers.tick(60_000);
+      await nextTurn();
+      assert.equal(session.getBranch().length, branch.length + 1);
+    });
+  }
 
   it("waits for a concurrent /bg stop during startup before completing shutdown", async (t) => {
     const { start, jobs, messages, entered, finish } = heldJob(t);

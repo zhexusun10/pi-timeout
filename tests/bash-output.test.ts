@@ -91,6 +91,20 @@ describe("foreground Bash output", () => {
     });
   }
 
+  it("preserves native Bash text for quick background commands, even when output looks like a status", async (t) => {
+    for (const [output, exitCode] of [["", 0], ["completed (exit code 0)\n\nready\n", 0], ["error\n", 7]] as const) {
+      const tool = foreground(async (_cmd, _cwd, { onData }) => {
+        onData(Buffer.from(output));
+        return { exitCode };
+      });
+      const native = await tool.execute("fg", { command: "test" }, undefined, undefined, ctx);
+      const quick = await tool.execute("bg", { command: "test", background: true }, undefined, undefined, ctx);
+      const path = quick.details?.fullOutputPath;
+      if (path) t.after(() => rm(path, { force: true }));
+      assert.deepEqual(quick.content, native.content);
+    }
+  });
+
   for (const lines of [2000, 2001, 2500]) {
     it(`agrees on foreground and quick background results for ${lines} short lines`, async (t) => {
       const output = `first\n${"x\n".repeat(lines - 2)}last\n`;
@@ -123,8 +137,9 @@ describe("foreground Bash output", () => {
           }
           const block = result.content[0];
           assert.ok(block?.type === "text");
-          const status = background ? "completed (exit code 0)\n\n" : "";
-          assert.equal(block.text, `${status}${expected.content}\n\n[Showing lines ${lines - 1999}-${lines} of ${lines}. Full output: ${path}]`);
+          assert.equal(block.text, `${expected.content}\n\n[Showing lines ${lines - 1999}-${lines} of ${lines}. Full output: ${path}]`);
+        } else {
+          assert.deepEqual(result.content, [{ type: "text", text: output }]);
         }
       }
     });
@@ -142,10 +157,9 @@ describe("foreground Bash output", () => {
       const path = result.details?.fullOutputPath;
       assert.ok(path);
       t.after(() => rm(path, { force: true }));
-      const status = background ? "completed (exit code 0)\n\n" : "";
       assert.deepEqual(result.content, [{
         type: "text",
-        text: `${status}${line.repeat(20)}\n\n[Showing lines 61-81 of 81 (20.0KB limit). Full output: ${path}]`,
+        text: `${line.repeat(20)}\n\n[Showing lines 61-81 of 81 (20.0KB limit). Full output: ${path}]`,
       }]);
     }
   });

@@ -24,7 +24,7 @@ pi install git:github.com/zhexusun10/pi-timeout
 
 ## Choosing how to run a command
 
-The agent still calls `bash`. Background support is enabled by default, but commands run in the foreground unless the agent sets `background: true`. Both modes respect Pi's `shellPath` and `shellCommandPrefix`. Foreground calls keep Pi's native rendering and structured result schema.
+The agent still calls `bash`. Background support is enabled by default, but commands run in the foreground unless the agent sets `background: true`. **With `codemode` active (`on` or `only`), Bash is foreground-only.** The Bash schema omits `background` for both direct and nested calls. The configured timeout still applies. Turning `codemode` off restores the session's background preference. Both modes respect Pi's `shellPath` and `shellCommandPrefix`. Foreground calls keep Pi's native rendering and structured result schema.
 
 | What the agent needs | `bash` arguments | What happens |
 | --- | --- | --- |
@@ -47,7 +47,7 @@ Suppose `npm test` accidentally starts in watch mode. The agent expected a final
 | --- | --- | --- |
 | [Codex CLI 0.177.4](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/tools/handlers/shell_spec.rs#L14-L18) · resumable `exec_command` | After the default 10-second `yield_time_ms` wait, a running command can return a session ID. [`write_stdin`](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/tools/handlers/shell_spec.rs#L98-L127) can collect more output or send input. | Interactive programs where the agent needs to keep talking to the process. |
 | [OpenCode 2.5.1](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/tool/plugin/shell.ts#L34-L86) · direct shell calls | After 120 seconds, the foreground command [moves to the background](https://github.com/anomalyco/opencode/pull/63699). The agent gets a notification when it exits. | A genuinely slow build can finish even if the agent underestimated its runtime. |
-| **pi-timeout 0.4.9** · Pi `bash` | After 120 seconds, Pi stops the foreground command and reports `Default timeout: Command timed out after 120 seconds`. | An accidental watcher doesn't keep rerunning tests on every subsequent edit. |
+| **pi-timeout 0.5.0** · Pi `bash` | After 120 seconds, Pi stops the foreground command and reports `Default timeout: Command timed out after 120 seconds`. | An accidental watcher doesn't keep rerunning tests on every subsequent edit. |
 
 For non-interactive tests, we prefer Pi's agent to get a 30-second test result in **one `bash` call**, without choosing a yield interval or managing a terminal session. If the tests hang, the deadline still applies. The cost is that an unexpectedly slow three-minute build also stops at two minutes. Give that build a longer `timeout` rather than raising the limit for every command.
 
@@ -56,7 +56,7 @@ For non-interactive tests, we prefer Pi's agent to get a 30-second test result i
 Use `background: true` without `nohup` or a trailing `&`. Pi tracks the command itself and captures both stdout and stderr. Since [v0.4.0](https://github.com/zhexusun10/pi-timeout/releases/tag/v0.4.0), programmatic callers can check `job_id` to tell the two outcomes apart:
 
 - **Final result:** If the result is ready within the startup window, Pi returns it directly, including failures and timeouts. There is no `job_id` and no follow-up turn.
-- **Job receipt:** Otherwise, Pi returns `job_id`, `full_output_path`, and `exit_code: null`. The agent can continue working or end its turn. When the job exits, Pi sends the output tail, log path, and exit code when available. **A receipt does not mean a server is ready.** Verify readiness before using it.
+- **Job receipt:** Otherwise, Pi returns `job_id`, `full_output_path`, and `exit_code: null`. The agent can continue working or end its turn. When the job exits, the notification identifies the job, reports the exit code when available, and shows the output. It repeats the log path only if the result is truncated. **A receipt does not mean a server is ready.** Verify readiness before using it.
 
 If the agent is still working, Pi queues the result as a steering message. The agent can use it after the current tool batch, without waiting for the entire run to end. This does not interrupt a running tool. If the agent is idle, the result starts a new turn.
 
@@ -70,13 +70,19 @@ Truncated previews report the visible line range and total line count, for examp
 
 For foreground and quick background results, `structuredContent.truncated` is `true` when either limit cuts the output. Use `full_output_path` to search the complete log with `grep` instead of loading it into context. The limits apply to the preview, not the file.
 
-Background jobs stream output to a private log in the OS temporary directory (`pi-bash-<16 hex digits>.log`). If the log writer falls behind, the extension pauses the local output pipe until the writer catches up. Only a bounded tail of the command's output is kept in memory for notifications and cancellation.
+Each running job has a six-digit `job_id` string (e.g. `/bg stop 382916`). IDs in launch receipts stay reserved after completion and when the session branch is reopened. Its private log in the OS temporary directory has an independent random name (`pi-bash-<16 hex digits>.log`). If the log writer falls behind, the extension pauses the local output pipe until the writer catches up. Only a bounded tail of the command's output is kept in memory for notifications and cancellation.
+
+After handoff, the extension waits for Pi to finish processing the launch receipt before saving snapshots or notifying the model. If a filter hides the receipt, the extension also withholds the job's output and notification. If the receipt is still pending five seconds after the job exits, it is treated as hidden.
+
+**Extension compatibility:** Pi handles permission checks and `tool_result` for the original Bash call. Background notifications and recovery snapshots come directly from the captured output, not another Bash call. Third-party Bash overrides and output filters are not supported for these results. If you rely on a redaction plugin, use `/bg off` and start a new session. Logs and saved output may contain sensitive data.
+
+For crash recovery, the extension saves changed output snapshots at handoff and then at intervals starting at 5 seconds and backing off to 60 seconds, with a 128 KiB snapshot budget per job. A crash can lose output since the last checkpoint. Older snapshots are not reused.
 
 - `/bg` shows running jobs, log paths, the current session's setting, and the default for new sessions.
 - `/bg stop <id>` waits for process-tree cleanup without waking the agent. On the next model request, the launch receipt is replaced with any captured output and `Background command aborted`. The original receipt remains in session history. Resuming a session uses the same rule for lost jobs, unless an actual completion was recorded. The extension never reopens a log path from a receipt.
 - Cancelling before execution reports `Operation aborted`. Cancelling during startup stops the command and reports any partial output followed by `Command aborted`. External signals and timeouts still notify the agent for jobs that returned an ID. After Pi returns a job ID, the job belongs to the session and survives the end of the calling turn. Quitting, reloading, or switching sessions stops remaining jobs and waits for cleanup without waking the agent. Logs stay in the temporary directory.
 
-The [background tests](https://github.com/zhexusun10/pi-timeout/blob/v0.4.9/tests/background.test.ts) exercise the 499/500/501 ms boundary, cancellation, cleanup, and escaped notification size. The [output tests](https://github.com/zhexusun10/pi-timeout/blob/v0.4.9/tests/bash-output.test.ts) check both limits, UTF-8, and access to full logs on failure. The [session tests](https://github.com/zhexusun10/pi-timeout/blob/v0.4.9/tests/extension.test.ts) verify queued delivery, silent stops, and recovery after reopening a session.
+The [background tests](https://github.com/zhexusun10/pi-timeout/blob/v0.5.0/tests/background.test.ts) exercise the 499/500/501 ms boundary, cancellation, cleanup, and escaped notification size. The [output tests](https://github.com/zhexusun10/pi-timeout/blob/v0.5.0/tests/bash-output.test.ts) check both limits, UTF-8, and access to full logs on failure. The [session tests](https://github.com/zhexusun10/pi-timeout/blob/v0.5.0/tests/extension.test.ts) verify queued delivery, silent stops, and recovery after reopening a session.
 
 ## Adjusting Bash settings in the TUI
 

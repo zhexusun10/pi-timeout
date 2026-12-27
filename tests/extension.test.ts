@@ -9,6 +9,7 @@ import { Type } from "typebox";
 import {
   createAgentSession,
   createBashToolDefinition,
+  createCodemodeExtension,
   DefaultResourceLoader,
   SessionManager,
   SettingsManager,
@@ -43,6 +44,7 @@ function createFakePi(): FakeHarness {
   const handlers = new Map<string, Array<(event: any, ctx: any) => unknown>>();
 
   const pi = {
+    getActiveTools: () => [...tools.keys()],
     registerTool(tool: ToolDefinition) {
       tools.set(tool.name, tool);
     },
@@ -117,7 +119,10 @@ function withIsolatedSettings<T>(fn: (settingsPath: string) => Promise<T> | T): 
     });
 }
 
-async function startSession(settingsPath: string, options: CreateAgentSessionOptions = {}) {
+async function startSession(
+  settingsPath: string, options: CreateAgentSessionOptions = {},
+  extensions: ((pi: ExtensionAPI) => void)[] = [],
+) {
   const cwd = process.cwd();
   const agentDir = join(settingsPath, "..", "agent");
   const loader = new DefaultResourceLoader({
@@ -127,7 +132,7 @@ async function startSession(settingsPath: string, options: CreateAgentSessionOpt
     noSkills: true,
     noPromptTemplates: true,
     noThemes: true,
-    extensionFactories: [piTimeout],
+    extensionFactories: extensions.includes(piTimeout) ? extensions : [piTimeout, ...extensions],
   });
   await loader.reload();
   const { session } = await createAgentSession({
@@ -318,7 +323,7 @@ describe("pi-timeout extension", () => {
         await bg.handler(`stop ${first}`, ctx);
         assert.match(notifications.at(-1)!.message, /Stopped/);
         await bg.handler("", ctx);
-        assert.ok(!notifications.at(-1)!.message.includes(first) && notifications.at(-1)!.message.includes(second));
+        assert.ok(!notifications.at(-1)!.message.includes(`${first}:`) && notifications.at(-1)!.message.includes(`${second}:`));
         await bg.handler(`stop ${first}`, ctx);
         assert.equal(notifications.at(-1)?.type, "warning");
         await shutdown({ type: "session_shutdown", reason: "reload" }, ctx);
@@ -351,7 +356,14 @@ describe("pi-timeout extension", () => {
         }), { stopReason: "toolUse" }),
         inspect, inspect, inspect,
       ]);
-      const session = await startSession(settingsPath, { sessionManager: manager, model: model.getModel() });
+      let observed = 0;
+      const session = await startSession(settingsPath, { sessionManager: manager, model: model.getModel() }, [
+        (pi) => pi.on("tool_execution_end", (event) => {
+          if (!event.parentToolCallId) return;
+          JSON.stringify(event.result);
+          ++observed;
+        }),
+      ]);
       let path: string | undefined;
       try {
         session.modelRuntime.registerNativeProvider(model.provider);
@@ -360,8 +372,9 @@ describe("pi-timeout extension", () => {
         assert.equal(receipt.isError, false);
         const { jobId, fullOutputPath } = receipt.details as { jobId: string; fullOutputPath: string };
         path = fullOutputPath;
-        assert.match(jobId, /^[a-f0-9]{16}$/);
+        assert.match(jobId, /^[1-9]\d{5}$/);
         await session.prompt(`/bg stop ${jobId}`);
+        assert.equal(observed, 0);
         assert.equal(model.state.callCount, 2);
         await session.prompt("continue");
         assert.equal(model.state.callCount, 3);
@@ -391,6 +404,84 @@ describe("pi-timeout extension", () => {
         }
       } finally {
         resumed.dispose();
+      }
+    });
+  });
+
+  it("delivers output with a read-only tool_result observer and no nested bash calls", async () => {
+    await withIsolatedSettings(async (settingsPath) => {
+      const manager = SessionManager.inMemory(process.cwd());
+      const model = fauxProvider({ tokensPerSecond: 100_000 });
+      const calls: unknown[] = [];
+      const results: unknown[] = [];
+      const session = await startSession(settingsPath, { sessionManager: manager, model: model.getModel() }, [
+        (pi) => {
+          pi.on("tool_call", (event) => {
+            if (event.toolName === "bash") calls.push(event.input.command);
+          });
+          pi.on("tool_result", (event) => {
+            if (event.toolName === "bash") results.push(event.input.command);
+          });
+        },
+      ]);
+      const command = "printf 'before'; sleep 1; printf '<after>&'";
+      const events = new EventEmitter();
+      const delivered = once(events, "delivered", { signal: AbortSignal.timeout(10_000) });
+      let path: string | undefined;
+      model.setResponses([
+        fauxAssistantMessage(fauxToolCall("bash", { command, background: true }), { stopReason: "toolUse" }),
+        ({ messages }) => {
+          const result = messages.find((m) => m.role === "toolResult");
+          if (result?.role === "toolResult") path = (result.details as { fullOutputPath: string }).fullOutputPath;
+          return fauxAssistantMessage("waiting");
+        },
+        ({ messages }) => {
+          events.emit("delivered", JSON.stringify(messages));
+          return fauxAssistantMessage("done");
+        },
+      ]);
+      try {
+        session.modelRuntime.registerNativeProvider(model.provider);
+        await session.prompt("start");
+        const [request] = await delivered;
+        await session.agent.waitForIdle();
+        assert.deepEqual(calls, [command]);
+        assert.deepEqual(results, [command]);
+        assert.match(request, /before&lt;after&gt;&amp;/);
+        const notice = manager.getBranch().find((e) => e.type === "custom_message" && e.customType === "bash-background-result");
+        assert.ok(notice?.type === "custom_message");
+        assert.equal(notice.content, `<background-result id="${(notice.details as { jobId: string }).jobId}" exit_code="0">\nbefore&lt;after&gt;&amp;\n</background-result>`);
+      } finally {
+        session.dispose();
+        if (path) rmSync(path, { force: true });
+      }
+    });
+  });
+
+  it("respects Pi blocking the actual background Bash call", async () => {
+    await withIsolatedSettings(async (settingsPath) => {
+      const model = fauxProvider({ tokensPerSecond: 100_000 });
+      const session = await startSession(settingsPath, { model: model.getModel() }, [
+        (pi) => pi.on("tool_call", (event) => {
+          if (event.toolName === "bash") return { block: true, reason: "blocked by policy" };
+        }),
+      ]);
+      let result: ToolResultMessage | undefined;
+      model.setResponses([
+        fauxAssistantMessage(fauxToolCall("bash", { command: "echo hello", background: true }), { stopReason: "toolUse" }),
+        ({ messages }) => {
+          result = messages.find((m): m is ToolResultMessage => m.role === "toolResult");
+          return fauxAssistantMessage("done");
+        },
+      ]);
+      try {
+        session.modelRuntime.registerNativeProvider(model.provider);
+        await session.prompt("start");
+        assert.equal(result?.isError, true);
+        assert.match(JSON.stringify(result?.content), /blocked by policy/);
+        assert.deepEqual(result?.details ?? {}, {});
+      } finally {
+        session.dispose();
       }
     });
   });
@@ -445,6 +536,116 @@ describe("pi-timeout extension", () => {
         const fields = (activeBash().parameters as { properties: Record<string, { description?: string }> }).properties;
         assert.deepEqual(fields.timeout, native.parameters.properties.timeout);
         assert.deepEqual(fields.background, initialModelProps?.background);
+      } finally {
+        session.dispose();
+      }
+    });
+  });
+
+  for (const mode of ["on", "only"] as const) {
+    it(`keeps Bash foreground-only while codemode is active (mode: ${mode})`, async () => {
+      await withIsolatedSettings(async (settingsPath) => {
+        const session = await startSession(settingsPath, { tools: ["+codemode"] }, [createCodemodeExtension({ mode })]);
+        const native = createBashToolDefinition(process.cwd());
+        const bash = () => session.getToolDefinition("bash")!;
+        try {
+          assert.ok(session.getActiveToolNames().includes("codemode"));
+          assert.doesNotMatch(JSON.stringify(bash().parameters), /background/i);
+          assert.doesNotMatch(bash().description, /background/i);
+          assert.deepEqual(bash().outputSchema, native.outputSchema);
+          await assert.rejects(
+            bash().execute("blocked", { command: "true", background: true }, undefined, undefined, {} as ExtensionToolContext),
+            /background bash jobs are disabled/i,
+          );
+          const { ctx, notifications } = createCommandContext();
+          await session.extensionRunner.getCommand("bg")!.handler("", ctx);
+          assert.match(notifications[0]!.message, /Background jobs: off/);
+          await session.prompt("/timeout 45");
+          await session.reload();
+          assert.match(JSON.stringify(bash().parameters), /default 45s/);
+          assert.doesNotMatch(JSON.stringify(bash().parameters), /background/i);
+          assert.equal(readTimeoutSettings().backgroundEnabled, true);
+        } finally {
+          session.dispose();
+        }
+      });
+    });
+
+
+    it(`omits background from the first model request when codemode loads first (mode: ${mode})`, async () => {
+      await withIsolatedSettings(async (settingsPath) => {
+        const model = fauxProvider({ tokensPerSecond: 100_000 });
+        const session = await startSession(settingsPath, { model: model.getModel() }, [
+          createCodemodeExtension({ mode }), piTimeout,
+        ]);
+        let request = "";
+        try {
+          session.modelRuntime.registerNativeProvider(model.provider);
+          model.setResponses([({ messages }) => {
+            request = JSON.stringify(messages);
+            return fauxAssistantMessage("ok");
+          }]);
+          session.setActiveToolsByName([...session.getActiveToolNames(), "codemode"]);
+          const bash = session.getAllTools().find((tool) => tool.name === "bash")!;
+          assert.doesNotMatch(JSON.stringify(bash.parameters), /background/i);
+          await session.prompt("hello");
+          assert.match(request, mode === "only" ? /bash\(args:/ : /"name":"bash"/);
+          assert.doesNotMatch(request, /"background":|background=true|background\?: boolean|job_id/);
+        } finally {
+          session.dispose();
+        }
+      });
+    });
+  }
+
+  it("follows codemode activation without overwriting the session's background preference", async () => {
+    await withIsolatedSettings(async (settingsPath) => {
+      const model = fauxProvider({ tokensPerSecond: 100_000 });
+      const session = await startSession(settingsPath, { model: model.getModel() }, [createCodemodeExtension()]);
+      const bash = () => session.getToolDefinition("bash")!;
+      try {
+        session.modelRuntime.registerNativeProvider(model.provider);
+        model.setResponses([fauxAssistantMessage("ok"), fauxAssistantMessage("ok")]);
+        const initial = session.getActiveToolNames();
+        assert.ok(!initial.includes("codemode"));
+        const original = bash();
+        assert.match(JSON.stringify(original.parameters), /background/);
+        session.setActiveToolsByName([...initial, "codemode"]);
+        await assert.rejects(
+          original.execute("stale", { command: "true", background: true }, undefined, undefined, {} as ExtensionToolContext),
+          /background bash jobs are disabled/i,
+        );
+        await session.prompt("codemode enabled");
+        assert.doesNotMatch(JSON.stringify(bash().parameters), /background/i);
+        await session.prompt("/bg off");
+        await session.reload();
+        session.setActiveToolsByName(initial);
+        await session.prompt("codemode disabled");
+        assert.match(JSON.stringify(bash().parameters), /background/);
+        assert.equal(readTimeoutSettings().backgroundEnabled, false);
+      } finally {
+        session.dispose();
+      }
+    });
+  });
+
+  it("persists a legacy preference before codemode can hide it from the declaration", async () => {
+    await withIsolatedSettings(async (settingsPath) => {
+      const cwd = process.cwd();
+      const manager = SessionManager.inMemory(cwd);
+      const declaration = (backgroundEnabled: boolean) => toToolDeclaration(createDefaultTimeoutBashToolDefinition({
+        cwd, backgroundEnabled, getDefaultTimeoutSeconds: () => 120,
+      }));
+      manager.appendMessage({ role: "system", content: "", toolsAdded: [declaration(true)], timestamp: 1 });
+      const session = await startSession(settingsPath, { sessionManager: manager, tools: ["+codemode"] }, [createCodemodeExtension()]);
+      try {
+        assert.doesNotMatch(JSON.stringify(session.getToolDefinition("bash")!.parameters), /background/);
+        manager.appendMessage({ role: "system", content: "", toolsAdded: [declaration(false)], timestamp: 2 });
+        await session.reload();
+        session.setActiveToolsByName(["bash"]);
+        await session.prompt("/timeout 45");
+        assert.match(JSON.stringify(session.getToolDefinition("bash")!.parameters), /background/);
+        assert.equal(manager.getBranch().filter((e) => e.type === "custom" && e.customType === "pi-timeout:background").length, 1);
       } finally {
         session.dispose();
       }
